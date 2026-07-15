@@ -73,10 +73,12 @@ export function buildAnthropicAuthConfig(apiKey: string, baseUrl?: string): Anth
  * gateway), matching the streaming path so web search behaves identically.
  */
 export function buildAnthropicSearchHeaders(auth: AnthropicAuthConfig): Record<string, string> {
+	const searchBetas = auth.isOAuth ? ["claude-code-20250219", "oauth-2025-04-20"] : [];
 	return buildProviderAnthropicHeaders({
 		apiKey: auth.apiKey,
 		baseUrl: auth.baseUrl,
 		isOAuth: auth.isOAuth,
+		coworkBetas: searchBetas,
 		extraBetas: ["web-search-2025-03-05"],
 		stream: false,
 		modelHeaders: resolveAnthropicCustomHeadersForBaseUrl(auth.baseUrl),

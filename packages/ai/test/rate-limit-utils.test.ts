@@ -3,11 +3,14 @@ import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { classify, Flag, is, isUsageLimit, retriable } from "@oh-my-pi/pi-ai/error/flags";
 import {
 	calculateRateLimitBackoffMs,
+	classifyTransient,
 	isConcurrencyCapExclusion,
 	isOpaqueStatusBody,
+	isTransientErrorMessage,
 	isUsageLimitOutcome,
 	isUsageLimitStatus,
 	parseRateLimitReason,
+	parseRetryAfterMsFromString,
 } from "@oh-my-pi/pi-ai/error/rate-limit";
 
 function googleRpc429(reason: string, retryDelay?: string, message = "Resource exhausted"): string {
@@ -613,5 +616,81 @@ describe("calculateRateLimitBackoffMs", () => {
 
 	it("returns a short backoff for CONCURRENT_LIMIT", () => {
 		expect(calculateRateLimitBackoffMs("CONCURRENT_LIMIT")).toBe(5_000);
+	});
+});
+
+describe("classifyTransient", () => {
+	it("returns 'envelope' for the Anthropic envelope-before-message_start pattern", () => {
+		expect(classifyTransient("anthropic stream envelope error: connection closed before message_start")).toBe(
+			"envelope",
+		);
+	});
+
+	it("returns 'rate_limit' for rate-limit messages", () => {
+		expect(classifyTransient("rate limit exceeded")).toBe("rate_limit");
+		expect(classifyTransient("HTTP 429: too many requests")).toBe("rate_limit");
+	});
+
+	it("returns 'model_capacity' for capacity-exhausted messages", () => {
+		expect(classifyTransient("overloaded")).toBe("model_capacity");
+		expect(classifyTransient("resource exhausted")).toBe("model_capacity");
+	});
+
+	it("returns 'server_error' for 5xx server errors", () => {
+		expect(classifyTransient("500 internal server error")).toBe("server_error");
+	});
+
+	it("returns 'transport' for the fork-local 'no error details in response' token", () => {
+		// Fork-local regression test — gosh-my-pi upstream does NOT include this token.
+		expect(classifyTransient("upstream call failed: no error details in response")).toBe("transport");
+	});
+
+	it("returns 'transport' for transport-level failures", () => {
+		expect(classifyTransient("socket hang up")).toBe("transport");
+		expect(classifyTransient("fetch failed")).toBe("transport");
+		expect(classifyTransient("request timeout")).toBe("transport");
+		expect(classifyTransient("connection refused")).toBe("transport");
+	});
+
+	it("returns undefined for non-classifiable inputs", () => {
+		expect(classifyTransient("some random error message")).toBeUndefined();
+		expect(classifyTransient("")).toBeUndefined();
+	});
+});
+
+describe("parseRetryAfterMsFromString", () => {
+	it("parses retry-after-ms with literal millisecond value", () => {
+		expect(parseRetryAfterMsFromString("retry-after-ms: 1234")).toBe(1234);
+	});
+
+	it("parses retry-after as seconds", () => {
+		expect(parseRetryAfterMsFromString("retry-after: 30")).toBe(30_000);
+	});
+
+	it("parses retry-after as a parseable date string into a finite millisecond delta", () => {
+		// The retry-after regex stops at whitespace/`,`/`;`, so an HTTP-date with commas/spaces
+		// is not parseable; an ISO-8601 timestamp without spaces is.
+		const ms = parseRetryAfterMsFromString("retry-after: 2026-10-21T07:28:00Z");
+		expect(ms).toBeDefined();
+		expect(ms!).toBeGreaterThan(0);
+		expect(ms!).toBeLessThan(Number.MAX_SAFE_INTEGER);
+	});
+
+	it("parses x-ratelimit-reset-ms as literal milliseconds", () => {
+		expect(parseRetryAfterMsFromString("x-ratelimit-reset-ms: 5000")).toBe(5000);
+	});
+
+	it("returns undefined when no retry-after header tokens are present", () => {
+		expect(parseRetryAfterMsFromString("unrelated error")).toBeUndefined();
+	});
+});
+
+describe("isTransientErrorMessage", () => {
+	it("returns true when classifyTransient yields a reason", () => {
+		expect(isTransientErrorMessage("socket hang up")).toBe(true);
+	});
+
+	it("returns false when classifyTransient yields undefined", () => {
+		expect(isTransientErrorMessage("some random error message")).toBe(false);
 	});
 });

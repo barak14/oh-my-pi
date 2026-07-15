@@ -591,6 +591,18 @@ export type AuthStorageOptions = {
 	 */
 	configValueResolver?: (config: string) => Promise<string | undefined>;
 	/**
+	 * Resolve an account-isolation pin for a provider: the identity (login email,
+	 * accountId, or projectId) that the OAuth credential pool is restricted to
+	 * for the current scope. When it returns a non-empty string, only the
+	 * matching stored OAuth account is eligible for automatic selection and
+	 * rotation, and {@link AuthStorage.getApiKey} refuses to fall back to env
+	 * vars / stored API keys / the fallback resolver — so a pinned project can
+	 * never spend a different account's quota. Return undefined for the default
+	 * (pooled, round-robin) behavior. Called fresh on each resolution so a
+	 * cwd-scoped settings change takes effect without reconstructing storage.
+	 */
+	accountScopeResolver?: (provider: string) => string | undefined;
+	/**
 	 * Optional callback fired when AuthStorage automatically disables a
 	 * credential because something detected it as no longer usable — today
 	 * that's the OAuth refresh-failure path in `getApiKey`. NOT fired for
@@ -1329,6 +1341,7 @@ export class AuthStorage {
 	#fallbackResolver?: (provider: string) => string | undefined;
 	#store: AuthCredentialStore;
 	#configValueResolver: (config: string) => Promise<string | undefined>;
+	#accountScopeResolver?: (provider: string) => string | undefined;
 	#refreshOAuthCredentialOverride?: AuthStorageOptions["refreshOAuthCredential"];
 	#fetchUsageReportsOverride?: AuthStorageOptions["fetchUsageReports"];
 	#sourceLabel?: string;
@@ -1351,6 +1364,7 @@ export class AuthStorage {
 	constructor(store: AuthCredentialStore, options: AuthStorageOptions = {}) {
 		this.#store = store;
 		this.#configValueResolver = options.configValueResolver ?? defaultConfigValueResolver;
+		this.#accountScopeResolver = options.accountScopeResolver;
 		this.#usageProviderResolver = options.usageProviderResolver ?? resolveDefaultUsageProvider;
 		this.#rankingStrategyResolver = options.rankingStrategyResolver ?? resolveDefaultRankingStrategy;
 		this.#usageCache = new AuthStorageUsageCache(this.#store);
@@ -1710,6 +1724,19 @@ export class AuthStorage {
 	/** Returns all credentials for a provider as an array */
 	#getCredentialsForProvider(provider: string): AuthCredential[] {
 		return this.#getStoredCredentials(provider).map(entry => entry.credential);
+	}
+
+	/**
+	 * Normalized account-isolation pin for `provider` (trimmed + lowercased), or
+	 * undefined when the pool is unrestricted. Read fresh from the injected
+	 * resolver each call so a cwd-scoped settings change takes effect without
+	 * reconstructing storage.
+	 */
+	#accountScopeFor(provider: string): string | undefined {
+		const raw = this.#accountScopeResolver?.(provider);
+		if (typeof raw !== "string") return undefined;
+		const normalized = raw.trim().toLowerCase();
+		return normalized.length > 0 ? normalized : undefined;
 	}
 
 	/** Composite key for round-robin tracking: "anthropic:oauth" or "openai:api_key" */
@@ -2835,6 +2862,15 @@ export class AuthStorage {
 		// caller is authenticating with an explicit key, not the broker's OAuth.
 		if (this.#runtimeOverrides.has(provider) || this.#configOverrides.has(provider)) return undefined;
 
+		// Account isolation: restrict attribution to the pinned account so the
+		// injected account_uuid matches the only account this scope will spend.
+		const scope = this.#accountScopeFor(provider);
+		const scopedOAuth =
+			scope === undefined
+				? oauthCredentials
+				: oauthCredentials.filter(credential => credentialMatchesAccountScope(scope, credential));
+		if (scopedOAuth.length === 0) return undefined;
+
 		// Prefer the session-sticky credential when available.
 		const sessionPref = this.#getSessionCredential(provider, sessionId);
 		// If the session has been routed to a stored API key, do not inject OAuth account_uuid.
@@ -2845,15 +2881,23 @@ export class AuthStorage {
 		// or fallback-resolver path in getApiKey() — neither is OAuth-authenticated, so
 		// account_uuid injection would misattribute traffic. Only apply this guard when
 		// sessionPref is absent; a recorded OAuth sticky (sessionPref.type === "oauth") must
-		// NOT be blocked even if an env key also happens to exist.
-		if (!sessionPref && (getEnvApiKey(provider) || this.#fallbackResolver?.(provider))) return undefined;
+		// NOT be blocked even if an env key also happens to exist. An active account scope
+		// refuses the env/fallback path entirely, so the pinned OAuth account still attributes.
+		if (scope === undefined && !sessionPref && (getEnvApiKey(provider) || this.#fallbackResolver?.(provider)))
+			return undefined;
 		// Resolve the sticky index against the full credential list — the index is
 		// recorded against the unfiltered provider array (by #recordSessionCredential /
 		// #tryOAuthCredential), not the OAuth-only subset, so dereferencing it into the
 		// filtered array would be off-by-N when any non-OAuth credential precedes the
 		// OAuth ones (e.g. [api_key, oauth_A, oauth_B] stored order).
 		const stickyCredential = sessionPref?.type === "oauth" ? allCredentials[sessionPref.index] : undefined;
-		return stickyCredential?.type === "oauth" ? stickyCredential : oauthCredentials[0];
+		if (
+			stickyCredential?.type === "oauth" &&
+			(scope === undefined || credentialMatchesAccountScope(scope, stickyCredential))
+		) {
+			return stickyCredential;
+		}
+		return scopedOAuth[0];
 	}
 
 	/**
@@ -4801,9 +4845,20 @@ export class AuthStorage {
 		sessionId?: string,
 		options?: AuthApiKeyOptions,
 	): Promise<OAuthResolutionResult | undefined> {
-		const credentials = this.#getCredentialsForProvider(provider)
+		const allOAuth = this.#getCredentialsForProvider(provider)
 			.map((credential, index) => ({ credential, index }))
 			.filter((entry): entry is { credential: OAuthCredential; index: number } => entry.credential.type === "oauth");
+
+		// Account isolation: when this provider is pinned to a specific account
+		// for the current scope, restrict the candidate pool to it. With no
+		// sibling in scope, the ranking / rotation / fallback logic below can
+		// never spend a different account's quota; an unavailable pinned account
+		// resolves to undefined and getApiKey() hard-fails instead of rotating.
+		const accountScope = this.#accountScopeFor(provider);
+		const credentials =
+			accountScope === undefined
+				? allOAuth
+				: allOAuth.filter(entry => credentialMatchesAccountScope(accountScope, entry.credential));
 
 		if (credentials.length === 0) return undefined;
 
@@ -5303,7 +5358,23 @@ export class AuthStorage {
 		options: AuthApiKeyOptions | undefined,
 	): Promise<boolean> {
 		const stored = this.#getStoredCredentials(provider);
-		const selected = stored[selection.index];
+		// The positional index can go stale: a concurrent disable (e.g. an
+		// earlier resolution pass soft-deleting this very credential) shifts
+		// later rows down. Never silently adopt whichever credential now
+		// occupies the slot — that swaps accounts mid-resolution and defeats
+		// account isolation. Re-locate the row by value, then by stable account
+		// identity (which survives peer token rotation); a credential that is
+		// gone from the store fails closed.
+		let selected: (typeof stored)[number] | undefined = stored[selection.index];
+		if (selected?.credential.type !== "oauth" || !authCredentialEquals(selected.credential, selection.credential)) {
+			const identityKey = resolveCredentialIdentityKey(provider, selection.credential);
+			selected = stored.find(
+				row =>
+					row.credential.type === "oauth" &&
+					(authCredentialEquals(row.credential, selection.credential) ||
+						(identityKey !== null && resolveCredentialIdentityKey(provider, row.credential) === identityKey)),
+			);
+		}
 		if (selected?.credential.type !== "oauth") return false;
 
 		const prepare = this.#store.prepareForRequest?.bind(this.#store);
@@ -5614,6 +5685,20 @@ export class AuthStorage {
 		if (oauthResolved) {
 			return oauthResolved.apiKey;
 		}
+
+		// Account isolation: the OAuth pool is pinned to a specific account for
+		// this scope but it could not be resolved (not logged in, refresh failed,
+		// or rate-limited). Refuse to fall back to env vars, stored API keys, or
+		// the custom resolver — that would spend a different account's quota and
+		// defeat the project's isolation. Fail loudly with a clear message.
+		const pinnedScope = this.#accountScopeFor(provider);
+		if (pinnedScope !== undefined) {
+			throw new AIError.MissingApiKeyError(
+				provider,
+				`Provider "${provider}" is pinned to account "${pinnedScope}" for this scope, but that account is unavailable (not logged in, token refresh failed, or rate-limited). Refusing to fall back to a different account.`,
+			);
+		}
+
 		const loginApiKeySelection = await this.#selectApiKeyCredential(
 			provider,
 			sessionId,
@@ -6883,4 +6968,15 @@ export class AuthStorage {
 		if (this.#fallbackResolver?.(provider) !== undefined) return "fallback resolver";
 		return undefined;
 	}
+}
+
+/**
+ * Whether `credential` is the account an isolation pin selects. `scope` is the
+ * pin value already normalized (trimmed + lowercased). Matches on email,
+ * accountId, or projectId so the pin works whether the provider keys identity
+ * on the login email (Anthropic, OpenAI) or an account/project id (Google).
+ */
+function credentialMatchesAccountScope(scope: string, credential: OAuthCredential): boolean {
+	const identities = [credential.email, credential.accountId, credential.projectId];
+	return identities.some(identity => identity?.trim().toLowerCase() === scope);
 }

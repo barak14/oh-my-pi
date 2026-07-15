@@ -40,6 +40,7 @@ export interface DiscoverAuthStorageOptions {
 	sourceLabel?: string;
 	/** Programmatic pool for SDK hosts. Takes precedence over the environment file. */
 	accountPool?: AuthBrokerAccountPool;
+	accountScopeResolver?: (provider: string) => string | undefined;
 }
 
 const SNAPSHOT_CACHE_REVALIDATION_TIMEOUT_MS = 500;
@@ -294,6 +295,7 @@ export async function discoverAuthStorage(options: DiscoverAuthStorageOptions = 
 		});
 		const storage = new AuthStorage(store, {
 			configValueResolver: options.configValueResolver,
+			accountScopeResolver: options.accountScopeResolver,
 			sourceLabel: options.sourceLabel ?? `broker ${brokerConfig.url}`,
 		});
 		await storage.reload();
@@ -303,6 +305,7 @@ export async function discoverAuthStorage(options: DiscoverAuthStorageOptions = 
 	const dbPath = getAgentDbPath(agentDir);
 	const storage = await AuthStorage.create(dbPath, {
 		configValueResolver: options.configValueResolver,
+		accountScopeResolver: options.accountScopeResolver,
 		sourceLabel: options.sourceLabel ?? `local ${dbPath}`,
 	});
 	await storage.reload();

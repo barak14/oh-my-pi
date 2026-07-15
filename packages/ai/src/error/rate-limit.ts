@@ -1,4 +1,4 @@
-import { extractRetryHint } from "@oh-my-pi/pi-utils";
+import { extractRetryHint, isUnexpectedSocketCloseMessage } from "@oh-my-pi/pi-utils";
 
 /**
  * Rate limit reason classification and backoff calculation utilities.
@@ -399,4 +399,110 @@ export function isAccountScopedCapText(message: string): boolean {
  */
 export function isConcurrencyCapExclusion(status: number | undefined, message: string | undefined): boolean {
 	return message !== undefined && parseRateLimitReason(message) === "CONCURRENT_LIMIT" && status !== 402;
+}
+const RETRY_AFTER_MS_PATTERN = /retry-after-ms\s*[:=]\s*(\d+)/i;
+const RETRY_AFTER_PATTERN = /retry-after\s*[:=]\s*([^\s,;]+)/i;
+const RESET_MS_PATTERN = /x-ratelimit-reset-ms\s*[:=]\s*(\d+)/i;
+const RESET_PATTERN = /x-ratelimit-reset\s*[:=]\s*(\d+)/i;
+
+/**
+ * Parse a literal Retry-After value from an error string. Recognizes:
+ *   - `retry-after-ms: <ms>`
+ *   - `retry-after: <seconds>` or `retry-after: <http-date>`
+ *   - `x-ratelimit-reset-ms: <ms>` or `x-ratelimit-reset: <seconds>` (epoch or relative)
+ */
+export function parseRetryAfterMsFromString(errorMessage: string): number | undefined {
+	const now = Date.now();
+	const retryAfterMsMatch = RETRY_AFTER_MS_PATTERN.exec(errorMessage);
+	if (retryAfterMsMatch) {
+		return Math.max(0, Number(retryAfterMsMatch[1]));
+	}
+
+	const retryAfterMatch = RETRY_AFTER_PATTERN.exec(errorMessage);
+	if (retryAfterMatch) {
+		const value = retryAfterMatch[1];
+		const seconds = Number(value);
+		if (!Number.isNaN(seconds)) {
+			return Math.max(0, seconds * 1000);
+		}
+		const dateMs = Date.parse(value);
+		if (!Number.isNaN(dateMs)) {
+			return Math.max(0, dateMs - now);
+		}
+	}
+
+	const resetMsMatch = RESET_MS_PATTERN.exec(errorMessage);
+	if (resetMsMatch) {
+		const resetMs = Number(resetMsMatch[1]);
+		if (!Number.isNaN(resetMs)) {
+			if (resetMs > 1_000_000_000_000) {
+				return Math.max(0, resetMs - now);
+			}
+			return Math.max(0, resetMs);
+		}
+	}
+
+	const resetMatch = RESET_PATTERN.exec(errorMessage);
+	if (resetMatch) {
+		const resetSeconds = Number(resetMatch[1]);
+		if (!Number.isNaN(resetSeconds)) {
+			if (resetSeconds > 1_000_000_000) {
+				return Math.max(0, resetSeconds * 1000 - now);
+			}
+			return Math.max(0, resetSeconds * 1000);
+		}
+	}
+
+	// Provider-suggested retry-hint text (e.g. Google "Please retry in 0.05s",
+	// `"retryDelay": "1.23s"`, generic "try again in 250ms"). Checked after the
+	// header-style tokens because explicit headers should win when present.
+	const retryHintMs = extractRetryHint(undefined, errorMessage);
+	if (retryHintMs !== undefined) {
+		return retryHintMs;
+	}
+
+	return undefined;
+}
+
+/** Reason discriminator on a transient error classification. */
+export type TransientReason = "envelope" | "transport" | "rate_limit" | "model_capacity" | "server_error";
+
+const ANTHROPIC_ENVELOPE_PATTERN = /anthropic stream envelope error:/i;
+const ANTHROPIC_ENVELOPE_BEFORE_START = /before message_start/i;
+
+// Fork-local addition: includes `no error details in response` and `rate.?limit`.
+// `rate.?limit` is redundant once parseRateLimitReason runs first, but kept for
+// belt-and-suspenders symmetry with the original transport regex.
+const TRANSPORT_PATTERN =
+	/overloaded|provider.?returned.?error|rate.?limit|too many requests|429|500|502|503|504|service.?unavailable|server.?error|internal.?error|retry your request|network.?error|connection.?error|connection.?refused|other side closed|fetch failed|upstream.?connect|reset before headers|socket hang up|timed? out|timeout|terminated|retry delay|stream stall|no error details in response|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)/i;
+
+/**
+ * Classify a transient error message into a {@link TransientReason}, or `undefined`
+ * if the message is not transient. Used by the retry-policy emission boundary
+ * and by the auto-compaction `Error`-throwing retry path.
+ */
+export function classifyTransient(errorMessage: string): TransientReason | undefined {
+	if (ANTHROPIC_ENVELOPE_PATTERN.test(errorMessage) && ANTHROPIC_ENVELOPE_BEFORE_START.test(errorMessage)) {
+		return "envelope";
+	}
+
+	const reason = parseRateLimitReason(errorMessage);
+	if (reason === "RATE_LIMIT_EXCEEDED") return "rate_limit";
+	if (reason === "MODEL_CAPACITY_EXHAUSTED") return "model_capacity";
+	if (reason === "SERVER_ERROR") return "server_error";
+
+	if (isUnexpectedSocketCloseMessage(errorMessage)) {
+		return "transport";
+	}
+
+	if (TRANSPORT_PATTERN.test(errorMessage)) {
+		return "transport";
+	}
+
+	return undefined;
+}
+
+/** Convenience: is this error message classifiable as transient (any reason)? */
+export function isTransientErrorMessage(errorMessage: string): boolean {
+	return classifyTransient(errorMessage) !== undefined;
 }
