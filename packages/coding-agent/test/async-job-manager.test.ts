@@ -536,6 +536,102 @@ describe("AsyncJobManager", () => {
 		await expect(reap).resolves.toBe(true);
 		expect(manager.getJob("hung-1")?.status).toBe("cancelled");
 	});
+
+	test("suppressDelivery prevents auto-delivery on success", async () => {
+		const completions: Array<{ jobId: string; text: string }> = [];
+		const manager = new AsyncJobManager({
+			onJobComplete: async (jobId, text) => {
+				completions.push({ jobId, text });
+			},
+		});
+
+		const jobId = manager.register("task", "quiet job", async () => "done silently", {
+			suppressDelivery: true,
+		});
+
+		await manager.waitForAll();
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+
+		expect(manager.getJob(jobId)?.status).toBe("completed");
+		expect(manager.getJob(jobId)?.resultText).toBe("done silently");
+		expect(completions).toHaveLength(0);
+	});
+
+	test("suppressDelivery prevents auto-delivery on failure", async () => {
+		const completions: Array<{ jobId: string; text: string }> = [];
+		const manager = new AsyncJobManager({
+			onJobComplete: async (jobId, text) => {
+				completions.push({ jobId, text });
+			},
+		});
+
+		const jobId = manager.register(
+			"task",
+			"quiet failing job",
+			async () => {
+				throw new Error("boom");
+			},
+			{ suppressDelivery: true },
+		);
+
+		await manager.waitForAll();
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+
+		expect(manager.getJob(jobId)?.status).toBe("failed");
+		expect(manager.getJob(jobId)?.errorText).toBe("boom");
+		expect(completions).toHaveLength(0);
+	});
+
+	test("deliverResult manually triggers exactly one delivery", async () => {
+		const completions: Array<{ jobId: string; text: string }> = [];
+		const manager = new AsyncJobManager({
+			onJobComplete: async (jobId, text) => {
+				completions.push({ jobId, text });
+			},
+		});
+
+		const jobId = manager.register("task", "suppressed", async () => "individual result", {
+			suppressDelivery: true,
+		});
+
+		await manager.waitForAll();
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+
+		expect(completions).toHaveLength(0);
+
+		manager.deliverResult(jobId, "manual");
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+
+		expect(completions).toEqual([{ jobId, text: "manual" }]);
+	});
+
+	test("batch of N suppressed jobs produces zero auto-deliveries, one manual delivery", async () => {
+		const completions: Array<{ jobId: string; text: string }> = [];
+		const manager = new AsyncJobManager({
+			maxRunningJobs: 5,
+			onJobComplete: async (jobId, text) => {
+				completions.push({ jobId, text });
+			},
+		});
+
+		const jobIds: string[] = [];
+		for (let i = 0; i < 3; i++) {
+			const id = manager.register("task", `task-${i}`, async () => `result-${i}`, {
+				suppressDelivery: true,
+			});
+			jobIds.push(id);
+		}
+
+		await manager.waitForAll();
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+
+		expect(completions).toHaveLength(0);
+
+		manager.deliverResult(jobIds[0], "batch summary");
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+
+		expect(completions).toEqual([{ jobId: jobIds[0], text: "batch summary" }]);
+	});
 });
 
 describe("AsyncJobManager smart poll-wait escalation", () => {

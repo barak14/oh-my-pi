@@ -1,6 +1,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { bareModelId, parseAnthropicModel } from "@oh-my-pi/pi-catalog/identity";
 import { TERMINAL } from "@oh-my-pi/pi-tui";
 import { formatDuration, formatNumber, getProjectDir, pathIsWithin, relativePathWithinRoot } from "@oh-my-pi/pi-utils";
 import { type Theme, type ThemeColor, theme } from "../../../modes/theme/theme";
@@ -724,6 +725,151 @@ const usageSegment: StatusLineSegment = {
 	},
 };
 
+// Group limits into status-line windows. Shared/untiered rows collapse to the
+// worst utilisation per window-id; tier-scoped rows (`scope.tier` set — e.g.
+// Anthropic's Fable/Opus weekly caps) surface as their own `<window>:<tier>`
+// entry when the tier matches the active model, and are dropped otherwise —
+// an Opus cap is meaningless pressure for a Fable session and vice versa
+// (mirrors scopeClaudeLimitsForModel in pi-ai's usage/claude.ts).
+interface QuotaWindow {
+	id: string;
+	label: string;
+	pct: number;
+	resetsAt: number | undefined;
+}
+
+function collectQuotaWindows(
+	limits: ReadonlyArray<{
+		amount: { used?: number; limit?: number; usedFraction?: number };
+		window?: { id: string; label: string; resetsAt?: number };
+		scope?: { tier?: string };
+	}>,
+	activeTier?: string,
+): QuotaWindow[] {
+	const byId = new Map<string, QuotaWindow>();
+	for (const limit of limits) {
+		const win = limit.window;
+		if (!win) continue;
+
+		const tier = limit.scope?.tier;
+		if (tier !== undefined && tier !== activeTier) continue;
+
+		let pct: number | undefined;
+		const fraction = limit.amount.usedFraction;
+		if (typeof fraction === "number" && Number.isFinite(fraction)) {
+			pct = Math.max(0, Math.min(1, fraction));
+		} else {
+			const used = limit.amount.used;
+			const max = limit.amount.limit;
+			if (typeof used === "number" && typeof max === "number" && max > 0) {
+				pct = Math.max(0, Math.min(1, used / max));
+			}
+		}
+		if (pct === undefined) continue;
+
+		const key = tier === undefined ? win.id : `${win.id}:${tier}`;
+		const existing = byId.get(key);
+		if (!existing || pct > existing.pct) {
+			byId.set(key, { id: key, label: win.label, pct, resetsAt: win.resetsAt });
+		}
+	}
+	return Array.from(byId.values());
+}
+
+// "5h", "7d", "1h" — bare window-id reads better than the verbose label
+// ("Claude 7 Day") on a constrained status line. Fall back to the label
+// when the id looks unhelpful (e.g. "primary"/"secondary" from Codex).
+function quotaWindowLabel(window: QuotaWindow): string {
+	const id = window.id;
+	if (/^\d/.test(id)) return id;
+	return window.label;
+}
+
+function formatQuotaCountdown(deltaMs: number): string {
+	if (deltaMs <= 0) return "now";
+	const minutes = Math.floor(deltaMs / 60_000);
+	if (minutes < 60) return `${minutes}m`;
+	const hours = Math.floor(minutes / 60);
+	if (hours < 24) {
+		const remMin = minutes % 60;
+		return remMin > 0 ? `${hours}h${remMin}m` : `${hours}h`;
+	}
+	const days = Math.floor(hours / 24);
+	const remHours = hours % 24;
+	return remHours > 0 ? `${days}d${remHours}h` : `${days}d`;
+}
+
+// Subscription-window segment (Claude 5h/7d, Codex 5h/weekly, Copilot monthly).
+// Pulls the active provider's report from the session-scoped UsageCache; the
+// status-line component is responsible for keeping that cache primed.
+const quotaSegment: StatusLineSegment = {
+	id: "quota",
+	render(ctx) {
+		const cache = ctx.usageCache;
+		const model = ctx.session.state.model;
+		const provider = model?.provider;
+		if (!cache || !provider) return { content: "", visible: false };
+
+		const report = cache.getReport(provider);
+		if (!report) return { content: "", visible: false };
+
+		// Active model family (fable/opus/sonnet/mythos) keys which tier-scoped
+		// rows are relevant; non-Anthropic ids parse to undefined → tier rows hidden.
+		const activeTier = model?.id ? parseAnthropicModel(bareModelId(model.id))?.kind : undefined;
+		const windows = collectQuotaWindows(report.limits, activeTier);
+		if (windows.length === 0) return { content: "", visible: false };
+
+		// Stable ordering: shorter windows first (5h before 7d) so the eye
+		// scans tightest-window → coarsest, with tier-scoped entries (`7d:fable`)
+		// right after their parent window. `durationMs` would be cleaner but
+		// isn't always available; pct of `1h`/`5h` < `1d`/`7d` works.
+		windows.sort((a, b) => {
+			const rank = (id: string): number => {
+				const m = /^(\d+)([hdwm])(:.+)?$/i.exec(id);
+				if (!m) return Number.MAX_SAFE_INTEGER;
+				const n = Number(m[1]);
+				const unit = m[2]?.toLowerCase();
+				const mult = unit === "h" ? 1 : unit === "d" ? 24 : unit === "w" ? 24 * 7 : unit === "m" ? 24 * 30 : 1;
+				const base = n * mult;
+				return m[3] ? base + 0.5 : base;
+			};
+			return rank(a.id) - rank(b.id);
+		});
+
+		const worstPct = windows.reduce((acc, w) => Math.max(acc, w.pct), 0);
+		const dot = theme.sep.dot;
+		const parts: string[] = [];
+		for (const win of windows) {
+			parts.push(`${quotaWindowLabel(win)} ${Math.round(win.pct * 100)}%`);
+		}
+
+		let text = parts.join(dot);
+
+		const opts = ctx.options.quota ?? {};
+		// Default-on for showReset — the countdown is the most asked-for
+		// detail for Max/subscription users worrying about a window flip.
+		const showReset = opts.showReset !== false;
+		if (showReset) {
+			const worst = windows.reduce((acc, w) => (w.pct > acc.pct ? w : acc), windows[0]!);
+			if (worst.resetsAt !== undefined) {
+				text += `${dot}${formatQuotaCountdown(worst.resetsAt - Date.now())}`;
+			}
+		}
+
+		// Match the `/quota` dashboard's tier ramp (75 / 85 / 95) — subscription
+		// windows can comfortably sit at 50% all session without anyone caring,
+		// so the context-pct thresholds (50 / 70 / 90) would cry wolf here.
+		const pctPercent = worstPct * 100;
+		let color: ThemeColor;
+		if (pctPercent >= 95) color = "error";
+		else if (pctPercent >= 85) color = "thinkingHigh";
+		else if (pctPercent >= 75) color = "warning";
+		else color = "statusLineContext";
+		const withTime = withIcon(theme.icon.time, text);
+		return { content: theme.fg(color, withTime), visible: true };
+	},
+};
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Segment Registry
 // ═══════════════════════════════════════════════════════════════════════════
@@ -752,6 +898,7 @@ export const SEGMENTS: Record<StatusLineSegmentId, StatusLineSegment> = {
 	cache_hit: cacheHitSegment,
 	session_name: sessionNameSegment,
 	usage: usageSegment,
+	quota: quotaSegment,
 	collab: collabSegment,
 };
 

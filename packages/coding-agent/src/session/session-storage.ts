@@ -68,6 +68,13 @@ export interface SessionStorage {
 	 */
 	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
 	statSync(path: string): SessionStorageStat;
+	/**
+	 * Async, non-blocking counterpart to {@link statSync}. Hot paths that stat
+	 * many files at once (e.g. paged session listing) MUST use this: file
+	 * backends resolve it through async I/O so a stat-all does not block the
+	 * event loop, while indexed backends resolve from their in-memory index.
+	 */
+	stat(path: string): Promise<SessionStorageStat>;
 	listFilesSync(dir: string, pattern: string): string[];
 
 	exists(path: string): Promise<boolean>;
@@ -259,6 +266,11 @@ export class FileSessionStorage implements SessionStorage {
 
 	statSync(path: string): SessionStorageStat {
 		const stats = fs.statSync(path);
+		return { size: stats.size, mtimeMs: stats.mtimeMs, mtime: stats.mtime };
+	}
+
+	async stat(fpath: string): Promise<SessionStorageStat> {
+		const stats = await fsp.stat(fpath);
 		return { size: stats.size, mtimeMs: stats.mtimeMs, mtime: stats.mtime };
 	}
 
@@ -719,6 +731,10 @@ export class MemorySessionStorage implements SessionStorage {
 			mtimeMs: entry.mtimeMs,
 			mtime: new Date(entry.mtimeMs),
 		};
+	}
+
+	async stat(path: string): Promise<SessionStorageStat> {
+		return this.statSync(path);
 	}
 
 	listFilesSync(dir: string, pattern: string): string[] {

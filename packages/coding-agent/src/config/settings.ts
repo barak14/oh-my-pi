@@ -287,12 +287,10 @@ function modelRoleValueFromUnknown(value: unknown): string | undefined {
 	const entries = stringArrayFromUnknown(value);
 	return entries.length === value.length ? entries.join(",") : undefined;
 }
-
 type EditVariantEntry = {
 	patternLower: string;
 	mode: EditMode;
 };
-
 function resolvePathScopedStringArray(settingPath: SettingPath, value: unknown, cwd: string): string[] | undefined {
 	if (!PATH_SCOPED_ARRAY_SETTINGS.has(settingPath) || !Array.isArray(value)) return undefined;
 
@@ -379,7 +377,7 @@ export class Settings {
 	 * source-project value. Maps role → original override value (`undefined`
 	 * when the role had no runtime override).
 	 */
-	#savedRuntimeModelRoleOverrides = new Map<string, string | undefined>();
+	#savedRuntimeModelRoleOverrides = new Map<string, string | string[] | undefined>();
 
 	/** Legacy `lastChangelogVersion` captured from config.yml during migration (now a marker file). */
 	#legacyLastChangelogVersion?: string;
@@ -871,16 +869,19 @@ export class Settings {
 		return this.get("bashInterceptor.patterns");
 	}
 
-	#modelRolesFromLayer(layer: RawSettings): Record<string, string> {
+	#modelRolesFromLayer(layer: RawSettings): Record<string, string | string[]> {
 		const value = getByPath(layer, ["modelRoles"]);
 		if (!isRecord(value)) return {};
 
-		const roles: Record<string, string> = {};
+		const roles: Record<string, string | string[]> = {};
 		for (const role in value) {
 			if (!Object.hasOwn(value, role)) continue;
-			const modelId = modelRoleValueFromUnknown(value[role]);
-			if (modelId !== undefined) {
-				roles[role] = modelId;
+			const raw = value[role];
+			if (typeof raw === "string") {
+				roles[role] = raw;
+			} else if (Array.isArray(raw)) {
+				const entries = stringArrayFromUnknown(raw);
+				if (entries.length === raw.length) roles[role] = entries;
 			}
 		}
 		return roles;
@@ -899,14 +900,14 @@ export class Settings {
 	 * capture invalidation independently of the whole-map replacement
 	 * semantics that `override("modelRoles", …)` carries.
 	 */
-	#setRuntimeModelRoleOverrides(next: Record<string, string>): void {
+	#setRuntimeModelRoleOverrides(next: Record<string, string | string[]>): void {
 		const prev = this.get("modelRoles");
 		setByPath(this.#overrides, ["modelRoles"], next);
 		this.#rebuildMerged();
 		this.#fireEffectiveSettingChanged("modelRoles", this.get("modelRoles"), prev);
 	}
 
-	#updateRuntimeModelRoleOverride(role: ModelRole | string, modelId: string | undefined): void {
+	#updateRuntimeModelRoleOverride(role: ModelRole | string, modelId: string | string[] | undefined): void {
 		const runtimeOverrides = getByPath(this.#overrides, ["modelRoles"]);
 		if (!isRecord(runtimeOverrides) || !Object.hasOwn(runtimeOverrides, role)) return;
 
@@ -980,7 +981,7 @@ export class Settings {
 		return overrides;
 	}
 
-	#setProjectModelRoleValue(role: ModelRole | string, modelId: string | null): void {
+	#setProjectModelRoleValue(role: ModelRole | string, modelId: string | string[] | null): void {
 		const prev = this.get("modelRoles");
 		const projectRoles = getByPath(this.#project, ["modelRoles"]);
 		const current: Record<string, unknown> = isRecord(projectRoles) ? { ...projectRoles } : {};
@@ -992,10 +993,12 @@ export class Settings {
 		this.#fireEffectiveSettingChanged("modelRoles", this.get("modelRoles"), prev);
 		this.#queueProjectSave();
 	}
-
 	/**
-	 * Set a model role (helper for modelRoles record). Passing `undefined`
-	 * clears the role from the persisted record and any runtime override.
+	 * Set a model role on the global settings layer. Accepts a single model id
+	 * or a fallback chain (`string[]`); {@link setModelRoleChain} is the
+	 * storage-mode-aware entry point that routes here or to
+	 * {@link setProjectModelRole}. Passing `undefined` clears the role from the
+	 * persisted record and any runtime override.
 	 *
 	 * In project storage mode, when a project edit has temporarily replaced
 	 * the process-wide runtime override for `role` and that override is still
@@ -1007,7 +1010,7 @@ export class Settings {
 	 * `overrideModelRoles`, or a storage-mode transition does not leave a
 	 * stale skip in place.
 	 */
-	setModelRole(role: ModelRole | string, modelId: string | undefined): void {
+	setModelRole(role: ModelRole | string, modelId: string | string[] | undefined): void {
 		const prev = this.get("modelRoles");
 		const current = this.#modelRolesFromLayer(this.#global);
 		if (modelId === undefined) {
@@ -1045,9 +1048,10 @@ export class Settings {
 		return !!this.getProjectModelRole(role);
 	}
 	/**
-	 * Set a model role in the current project's settings layer.
+	 * Set a model role on the current project's settings layer. Accepts a single
+	 * model id or a fallback chain (`string[]`).
 	 */
-	setProjectModelRole(role: ModelRole | string, modelId: string): void {
+	setProjectModelRole(role: ModelRole | string, modelId: string | string[]): void {
 		this.#setProjectModelRoleValue(role, modelId);
 		this.#captureRuntimeModelRoleOverride(role);
 		this.#updateRuntimeModelRoleOverride(role, modelId);
@@ -1062,18 +1066,31 @@ export class Settings {
 	}
 
 	/**
-	 * Get a model role (helper for modelRoles record).
+	 * Set a model role to a fallback chain, honouring {@link modelRoleStorage}:
+	 * project mode writes the current project layer (`.omp/config.yml`), global
+	 * mode writes the global layer — mirroring the model selector's routing.
+	 * Single-element chains collapse to a plain string for clean YAML; an empty
+	 * chain clears the role from the target layer.
 	 */
-	getModelRole(role: ModelRole | string): string | undefined {
-		const roles: unknown = this.get("modelRoles");
-		if (!isRecord(roles)) return undefined;
-		return modelRoleValueFromUnknown(roles[role]);
+	setModelRoleChain(role: ModelRole | string, chain: string[]): void {
+		const trimmed = chain.map(s => s.trim()).filter(Boolean);
+		const value: string | string[] | undefined =
+			trimmed.length === 0 ? undefined : trimmed.length === 1 ? trimmed[0]! : trimmed;
+		if (this.get("modelRoleStorage") === "project") {
+			if (value === undefined) {
+				this.clearProjectModelRole(role);
+			} else {
+				this.setProjectModelRole(role, value);
+			}
+		} else {
+			this.setModelRole(role, value);
+		}
 	}
 	/**
 	 * Get a model role from only the global settings layer.
 	 */
 	getGlobalModelRole(role: ModelRole | string): string | undefined {
-		const modelId = this.#modelRolesFromLayer(this.#global)[role];
+		const modelId = modelRoleValueFromUnknown(this.#modelRolesFromLayer(this.#global)[role]);
 		return modelId || undefined;
 	}
 
@@ -1081,7 +1098,7 @@ export class Settings {
 	 * Get a model role from only the current project settings layer.
 	 */
 	getProjectModelRole(role: ModelRole | string): string | undefined {
-		const modelId = this.#modelRolesFromLayer(this.#project)[role];
+		const modelId = modelRoleValueFromUnknown(this.#modelRolesFromLayer(this.#project)[role]);
 		return modelId || undefined;
 	}
 
@@ -1114,33 +1131,56 @@ export class Settings {
 	}
 
 	/**
-	 * Get all model roles (helper for modelRoles record).
+	 * Get a model role as a string. When the underlying value is a chain,
+	 * returns the chain joined by commas — `normalizeModelPatternList`
+	 * downstream splits on commas, so behaviour matches what callers got
+	 * pre-B5 from a comma-separated single-string entry.
+	 *
+	 * For chain-aware consumers, prefer {@link getModelRoleChain}.
 	 */
-	getModelRoles(): ReadOnlyDict<string> {
-		const roles: unknown = this.get("modelRoles");
-		if (!isRecord(roles)) return {};
+	getModelRole(role: ModelRole | string): string | undefined {
+		const value = this.get("modelRoles")[role];
+		if (value === undefined) return undefined;
+		if (typeof value === "string") return value;
+		if (Array.isArray(value)) return value.join(",");
+		return undefined;
+	}
 
-		const normalized: Record<string, string> = {};
-		for (const role in roles) {
-			if (!Object.hasOwn(roles, role)) continue;
-			const modelId = modelRoleValueFromUnknown(roles[role]);
-			if (modelId !== undefined) {
-				normalized[role] = modelId;
-			}
-		}
-		return normalized;
+	/**
+	 * Get a model role as an ordered fallback chain. Single-string entries
+	 * are returned as a one-element array; comma-separated single strings
+	 * are split per `normalizeModelPatternList` semantics; arrays are
+	 * passed through with empty/whitespace entries dropped.
+	 *
+	 * Returns `undefined` only when the role is unset.
+	 */
+	getModelRoleChain(role: ModelRole | string): string[] | undefined {
+		const value = this.get("modelRoles")[role];
+		if (value === undefined) return undefined;
+		const raw = Array.isArray(value) ? value : value.split(",");
+		const cleaned = raw.map(s => s.trim()).filter(Boolean);
+		return cleaned.length > 0 ? cleaned : undefined;
+	}
+
+	/**
+	 * Get all model roles as the raw record (string | string[] values).
+	 */
+	getModelRoles(): ReadOnlyDict<string | string[]> {
+		return this.get("modelRoles");
 	}
 
 	/*
-	 * Override model roles (helper for modelRoles record).
+	 * Override model roles (helper for modelRoles record). Existing roles
+	 * not present in `roles` are preserved.
 	 */
-	overrideModelRoles(roles: ReadOnlyDict<string>): void {
+	overrideModelRoles(roles: ReadOnlyDict<string | string[]>): void {
 		const next = this.#modelRolesFromLayer(this.#overrides);
-		for (const [role, modelId] of Object.entries(roles)) {
-			if (modelId) {
-				next[role] = modelId;
-				this.#savedRuntimeModelRoleOverrides.delete(role);
-			}
+		for (const [role, value] of Object.entries(roles)) {
+			if (value === undefined || value === null) continue;
+			if (typeof value === "string" && value.length === 0) continue;
+			if (Array.isArray(value) && value.length === 0) continue;
+			next[role] = value;
+			this.#savedRuntimeModelRoleOverrides.delete(role);
 		}
 		this.#setRuntimeModelRoleOverrides(next);
 	}

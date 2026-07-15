@@ -59,7 +59,14 @@ import {
 	type TtsrInjectionEntry,
 	type UsageStatistics,
 } from "./session-entries";
-import { findMostRecentSession, listAllSessions, listSessions, type SessionInfo } from "./session-listing";
+import {
+	findMostRecentSession,
+	listAllSessions,
+	listSessions,
+	listSessionsPage,
+	type SessionInfo,
+	type SessionPage,
+} from "./session-listing";
 import {
 	loadEntriesFromFile,
 	loadSessionFile,
@@ -2916,6 +2923,22 @@ export class SessionManager {
 	): Promise<SessionInfo[]> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		return listSessions(dir, storage);
+	}
+
+	/**
+	 * List one page of sessions for a project directory (newest first). Cheaper
+	 * than {@link SessionManager.list} for large projects: only the requested
+	 * slice is deep-scanned, and lifecycle status is skipped.
+	 */
+	static async listPage(
+		cwd: string,
+		offset: number,
+		limit: number,
+		sessionDir?: string,
+		storage: SessionStorage = new FileSessionStorage(),
+	): Promise<SessionPage> {
+		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
+		return listSessionsPage(dir, storage, offset, limit);
 	}
 
 	/** List all sessions across all project directories. */

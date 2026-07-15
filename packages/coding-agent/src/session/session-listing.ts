@@ -69,7 +69,7 @@ const SESSION_LIST_MAX_WORKERS = 16;
 /**
  * Memoizes {@link scanSessionFile} results keyed by stat identity so listing
  * refreshes (resume picker opens, startup recent-sessions, cross-project
- * scans) skip the open+read+parse for unchanged files. The `statSync` still
+ * scans) skip the open+read+parse for unchanged files. The `stat` still
  * runs on every scan — it IS the invalidation check: a hit requires both
  * `mtimeMs` and `size` to match. This covers the two mutation paths:
  * - streaming appends grow `size` (and bump `mtimeMs`);
@@ -396,7 +396,7 @@ async function scanSessionFile(
 ): Promise<SessionInfo | undefined> {
 	let stat: SessionStorageStat;
 	try {
-		stat = storage.statSync(file);
+		stat = await storage.stat(file);
 	} catch {
 		// Missing/unstatable file: no stat identity to cache under.
 		return undefined;
@@ -608,6 +608,52 @@ async function scanSessionDirReadOnly(
  */
 export function listSessions(sessionDir: string, storage: SessionStorage): Promise<SessionInfo[]> {
 	return scanSessionDir(sessionDir, storage, true);
+}
+
+export interface SessionPage {
+	sessions: SessionInfo[];
+	total: number;
+}
+
+/**
+ * List one page of sessions (newest first) cheaply: stat every candidate to
+ * order by mtime, then deep-scan only the requested slice. Lifecycle status is
+ * skipped — the paged pickers do not display it, and reading each file's tail
+ * window is the dominant cost when a project has many sessions.
+ *
+ * Orphaned-backup recovery runs only for the first page (offset 0) so load-more
+ * fetches don't repeat the directory repair.
+ */
+export async function listSessionsPage(
+	sessionDir: string,
+	storage: SessionStorage,
+	offset: number,
+	limit: number,
+): Promise<SessionPage> {
+	try {
+		if (offset === 0) await recoverOrphanedBackups(sessionDir, storage);
+		const files = storage.listFilesSync(sessionDir, "*.jsonl");
+		// Stat every candidate to order by mtime. Async + parallel so a file
+		// backend's stat-all runs off the event loop: a synchronous `statSync`
+		// loop over a large session dir would freeze the serve sidecar — stalling
+		// WebSocket frames and every other in-flight request — for the whole scan,
+		// which is what made project flips slow in proportion to session count.
+		const ordered = await Promise.all(
+			files.map(async file => {
+				try {
+					return { file, mtimeMs: (await storage.stat(file)).mtimeMs };
+				} catch {
+					return { file, mtimeMs: 0 };
+				}
+			}),
+		);
+		ordered.sort((a, b) => b.mtimeMs - a.mtimeMs);
+		const pageFiles = ordered.slice(offset, offset + limit).map(entry => entry.file);
+		const sessions = await collectSessionsFromFiles(pageFiles, storage, false);
+		return { sessions, total: ordered.length };
+	} catch {
+		return { sessions: [], total: 0 };
+	}
 }
 
 /**

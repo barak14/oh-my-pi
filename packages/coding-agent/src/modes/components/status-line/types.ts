@@ -6,6 +6,7 @@ import type {
 	StatusLineSeparatorStyle,
 } from "../../../config/settings-schema";
 import type { AgentSession } from "../../../session/agent-session";
+import type { UsageCache } from "../../../usage-cache";
 import type { ActiveRepoContext } from "../../../utils/active-repo-context";
 import type { LoopLimitRuntime } from "../../loop-limit";
 
@@ -24,6 +25,7 @@ export interface StatusLineSegmentOptions {
 	path?: { abbreviate?: boolean; maxLength?: number; stripWorkPrefix?: boolean };
 	git?: { showBranch?: boolean; showStaged?: boolean; showUnstaged?: boolean; showUntracked?: boolean };
 	time?: { format?: "12h" | "24h"; showSeconds?: boolean };
+	quota?: { showReset?: boolean };
 }
 
 export interface StatusLineSettings {
@@ -139,6 +141,12 @@ export interface SegmentContext {
 		sevenDay?: { percent: number; resetHours?: number };
 		monthly?: { percent: number; resetHours?: number };
 	} | null;
+	/**
+	 * Cached provider usage reports (subscription/quota windows). The
+	 * `quota` segment reads from this; `undefined` when the session has
+	 * no OAuth credentials or hasn't primed the cache yet.
+	 */
+	usageCache?: UsageCache;
 }
 
 export interface RenderedSegment {

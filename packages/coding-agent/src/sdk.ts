@@ -108,6 +108,7 @@ import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal }
 import type { HindsightSessionState } from "./hindsight/state";
 import { LocalProtocolHandler, type LocalProtocolOptions } from "./internal-urls";
 import { setSharedLspEnabled } from "./lsp/client";
+import { tierMessagesForFeedback } from "./lsp/diagnostic-tiers";
 import { LSP_STARTUP_EVENT_CHANNEL, type LspStartupEvent } from "./lsp/startup-events";
 import {
 	deduplicateMCPToolsByName,
@@ -244,18 +245,20 @@ function buildLateDiagnosticsBatchMessage(
 	entries: DeferredDiagnosticsEntry[],
 ): CustomMessage<LateDiagnosticsDetails> | null {
 	if (entries.length === 0) return null;
+	// Rendered content demotes forward-ref diagnostics (compact block);
+	// the details sidecar keeps the raw messages.
 	const files = entries.map(entry => ({
 		path: entry.path,
 		summary: entry.summary,
-		messages: entry.messages,
+		messages: tierMessagesForFeedback(entry.messages),
 		errored: entry.errored,
 	}));
 	const details: LateDiagnosticsDetails = {
-		files: files.map(file => ({
-			path: file.path,
-			summary: file.summary,
-			errored: file.errored,
-			messages: file.messages,
+		files: entries.map(entry => ({
+			path: entry.path,
+			summary: entry.summary,
+			errored: entry.errored,
+			messages: entry.messages,
 		})),
 	};
 	return {
@@ -2375,7 +2378,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						}
 					}
 					if (fallbackSelectors.length > 0) {
-						const modelRoles: Record<string, string> = {};
+						const modelRoles: Record<string, string | string[]> = {};
 						const existingRoles = settings.getModelRoles();
 						for (const role in existingRoles) {
 							const selector = existingRoles[role];
@@ -3769,12 +3772,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					try {
 						const result = await logger.time("warmupLspServers", warmupLspServers, cwd);
 						const serversByName = new Map(result.servers.map(server => [server.name, server] as const));
-						for (const server of lspServers ?? []) {
-							const next = serversByName.get(server.name);
-							if (!next) continue;
-							server.status = next.status;
-							server.fileTypes = next.fileTypes;
-							server.error = next.error;
+						// Reconcile the un-gated "connecting" snapshot with the warmup
+						// result: update warmed servers and drop ones gated out by the
+						// file-presence check (e.g. a C# server matched only via `.git`
+						// in a repo with no `.cs` files) so the welcome/footer list
+						// matches the sidebar.
+						if (lspServers) {
+							const warmed = lspServers.filter(server => {
+								const next = serversByName.get(server.name);
+								if (!next) return false;
+								server.status = next.status;
+								server.fileTypes = next.fileTypes;
+								server.error = next.error;
+								return true;
+							});
+							lspServers.length = 0;
+							lspServers.push(...warmed);
 						}
 						const event: LspStartupEvent = {
 							type: "completed",

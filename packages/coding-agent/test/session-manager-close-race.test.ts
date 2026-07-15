@@ -90,6 +90,9 @@ class CloseHoldingStorage implements SessionStorage {
 	statSync(p: string) {
 		return this.#inner.statSync(p);
 	}
+	stat(p: string) {
+		return this.#inner.stat(p);
+	}
 	listFilesSync(dir: string, pattern: string): string[] {
 		return this.#inner.listFilesSync(dir, pattern);
 	}

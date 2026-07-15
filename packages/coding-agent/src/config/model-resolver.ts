@@ -36,6 +36,8 @@ import {
 	parseThinkingLevel,
 	resolveThinkingLevelForModel,
 } from "../thinking";
+import type { LocalProbeCache, RoutingDecision, UsageCache } from "../usage-cache";
+import { resolveRouting } from "../usage-cache/routing";
 import { isAuthenticated, kNoAuth, type ModelRegistry } from "./model-registry";
 import {
 	DEFAULT_MODEL_ROLE_ALIAS,
@@ -1270,6 +1272,38 @@ export function resolveAgentAdvisorSelection(
 	}
 	if (options.agentAdvisor === true) return {};
 	return agentPattern ? { model: agentPattern } : undefined;
+}
+
+/**
+ * Chain-aware extension of {@link resolveAgentModelPatterns}.
+ *
+ * Same input precedence as the patterns version, but returns a
+ * structured {@link RoutingDecision} so the dispatch site can:
+ *
+ * - Get the chosen single-entry pattern (`decision.chosenPattern`).
+ * - Surface a `[router]` chat notice (`decision.notice`) when routing
+ *   diverges from the chain head or a tier crosses a threshold.
+ * - Render `/quota`-style dashboards with per-entry reasons.
+ *
+ * Caches are optional. When omitted, the decision degrades to "all
+ * entries OK and reachable" — same as `resolveAgentModelPatterns`
+ * with the chain head selected.
+ */
+export interface AgentRoutingResolutionOptions extends AgentModelPatternResolutionOptions {
+	role?: string;
+	usageCache?: UsageCache;
+	probeCache?: LocalProbeCache;
+}
+
+export function resolveAgentRouting(options: AgentRoutingResolutionOptions): RoutingDecision {
+	const chain = resolveAgentModelPatterns(options);
+	return resolveRouting({
+		chain,
+		role: options.role,
+		settings: options.settings,
+		usageCache: options.usageCache,
+		probeCache: options.probeCache,
+	});
 }
 
 /**

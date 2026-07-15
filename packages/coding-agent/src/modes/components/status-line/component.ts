@@ -14,6 +14,7 @@ import { settings } from "../../../config/settings";
 import type { AgentSession } from "../../../session/agent-session";
 import type { OAuthAccountIdentity } from "../../../session/auth-storage";
 import { limitMatchesActiveAccount } from "../../../slash-commands/helpers/active-oauth-account";
+import type { UsageCache } from "../../../usage-cache";
 import { type ActiveRepoContext, resolveActiveRepoContextSync } from "../../../utils/active-repo-context";
 import * as git from "../../../utils/git";
 import * as jj from "../../../utils/jj";
@@ -361,6 +362,7 @@ export class StatusLineComponent implements Component {
 	#gitUnwatch: (() => void) | null = null;
 	#gitWatcherUnavailable = false;
 	#onBranchChange: (() => void) | null = null;
+	#onUsageChange: (() => void) | null = null;
 	#disposed = false;
 	#autoCompactEnabled: boolean = true;
 	/** Pulse timer for the running-speculation indicator; live only while speculation runs. */
@@ -402,6 +404,7 @@ export class StatusLineComponent implements Component {
 	#focusedAgentId: string | undefined;
 	#activeRepoCache: ActiveRepoCache | undefined;
 
+	#usageRefreshInFlight: boolean = false;
 	// Git status caching (1s TTL)
 	#cachedGitStatus: { staged: number; unstaged: number; untracked: number } | null = null;
 	#cachedGitStatusCwd: string | undefined = undefined;
@@ -685,6 +688,10 @@ export class StatusLineComponent implements Component {
 	watchBranch(onBranchChange: () => void): void {
 		this.#onBranchChange = onBranchChange;
 		this.#setupGitWatcher();
+	}
+
+	watchUsage(onUsageChange: () => void): void {
+		this.#onUsageChange = onUsageChange;
 	}
 
 	#setupGitWatcher(): void {
@@ -1640,6 +1647,7 @@ export class StatusLineComponent implements Component {
 			contextPercent = collabState.contextUsage.percent ?? contextPercent;
 		}
 
+		const usageCache = this.#getUsageCacheForRender();
 		const shouldResolveActiveRepo = this.#gitEnabled() && (includePath || includeGit || includePr);
 		const projectDir = getProjectDir();
 		const activeRepoCache = shouldResolveActiveRepo
@@ -1699,7 +1707,41 @@ export class StatusLineComponent implements Component {
 			},
 			worktree: activeRepoCache.worktree,
 			usage: this.#cachedUsage,
+			usageCache,
 		};
+	}
+
+	/**
+	 * Read the session's usage cache and, when the `quota` segment is
+	 * active, fire a background refresh if the cache is stale. The
+	 * refresh resolves into `#onUsageChange` so the editor top border
+	 * re-renders with fresh percentages. Cheap when stale fetches are
+	 * coalesced by `UsageCache`; a no-op when no quota segment is
+	 * resolved.
+	 */
+	#getUsageCacheForRender(): UsageCache | undefined {
+		const cache = this.session.getUsageCache?.();
+		if (!cache) return undefined;
+		if (!this.#quotaSegmentActive()) return cache;
+		if (this.#usageRefreshInFlight || cache.isFresh) return cache;
+
+		this.#usageRefreshInFlight = true;
+		const before = cache.lastFetchedAt;
+		void cache
+			.prime()
+			.catch(() => {})
+			.finally(() => {
+				this.#usageRefreshInFlight = false;
+				if (cache.lastFetchedAt !== before) {
+					this.#onUsageChange?.();
+				}
+			});
+		return cache;
+	}
+
+	#quotaSegmentActive(): boolean {
+		const resolved = this.#resolveSettings();
+		return resolved.leftSegments.includes("quota") || resolved.rightSegments.includes("quota");
 	}
 
 	#resolveSettings(): EffectiveStatusLineSettings {

@@ -254,7 +254,7 @@ function installSubagentRetryFallbackChain(args: {
 	}
 
 	const role = `${SUBAGENT_RETRY_FALLBACK_ROLE_PREFIX}${id}`;
-	const modelRoles: Record<string, string> = {};
+	const modelRoles: Record<string, string | string[]> = {};
 	const existingRoles = settings.getModelRoles();
 	for (const existingRole in existingRoles) {
 		const selector = existingRoles[existingRole];
@@ -1039,6 +1039,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		requests: 0,
 		tokens: 0,
 		cost: 0,
+		contextTokens: 0,
 		durationMs: 0,
 		modelOverride: args.modelOverride,
 		modelRole: args.modelRole,

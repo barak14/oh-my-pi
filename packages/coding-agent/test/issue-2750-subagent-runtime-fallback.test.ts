@@ -192,7 +192,7 @@ describe("subagent runtime model resolution", () => {
 		const fallback = model("openai-codex", "gpt-5.6-sol");
 		let childFallbackChains: Record<string, string[]> | undefined;
 		let childFallbackChainKeys: string[] = [];
-		let childModelRole: string | undefined;
+		let childModelRole: string | string[] | undefined;
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 			if (!options) throw new Error("Expected createAgentSession options");
 			childFallbackChains = options.settings?.get("retry.fallbackChains") as Record<string, string[]> | undefined;
@@ -366,7 +366,7 @@ describe("subagent runtime model resolution", () => {
 		const primary = model("lm-studio", "local-reviewer");
 		const fallback = model("openai-codex", "gpt-5.6-sol");
 		let childFallbackChains: unknown;
-		let childModelRole: string | undefined;
+		let childModelRole: string | string[] | undefined;
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 			if (!options) throw new Error("Expected createAgentSession options");
 			childFallbackChains = options.settings?.get("retry.fallbackChains");
@@ -406,7 +406,7 @@ describe("subagent runtime model resolution", () => {
 	it("keeps a single local subagent model pinned without a configured fallback chain", async () => {
 		const primary = model("lm-studio", "local-reviewer");
 		const parent = model("openai-codex", "gpt-5.6-sol");
-		let childModelRole: string | undefined;
+		let childModelRole: string | string[] | undefined;
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 			if (!options) throw new Error("Expected createAgentSession options");
 			childModelRole = options.settings?.getModelRoles()["subagent:single-model-no-fallback"];
@@ -437,7 +437,7 @@ describe("subagent runtime model resolution", () => {
 	it("preserves malformed fallback configuration for child validation", async () => {
 		const primary = model("lm-studio", "local-reviewer");
 		let childFallbackChains: unknown;
-		let childModelRole: string | undefined;
+		let childModelRole: string | string[] | undefined;
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 			if (!options) throw new Error("Expected createAgentSession options");
 			childFallbackChains = options.settings?.get("retry.fallbackChains");
@@ -469,7 +469,7 @@ describe("subagent runtime model resolution", () => {
 	it("leaves malformed default fallback entries for child validation", async () => {
 		const primary = model("lm-studio", "local-reviewer");
 		let childFallbackChains: unknown;
-		let childModelRole: string | undefined;
+		let childModelRole: string | string[] | undefined;
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 			if (!options) throw new Error("Expected createAgentSession options");
 			childFallbackChains = options.settings?.get("retry.fallbackChains");

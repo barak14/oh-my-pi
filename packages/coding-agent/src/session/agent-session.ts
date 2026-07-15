@@ -53,6 +53,7 @@ import {
 	type ShakeConfig,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
+	Api,
 	AssistantMessage,
 	CodexCompactionContext,
 	ImageContent,
@@ -75,7 +76,7 @@ import type {
 	UsageReport,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
-import { type Effort, streamSimple } from "@oh-my-pi/pi-ai";
+import { completeSimple, type Effort, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
@@ -101,7 +102,7 @@ import { type AdvisorConfig, type AdvisorRuntimeStatus, loadAdvisorTranscriptCos
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, type AsyncJob, AsyncJobManager } from "../async";
 import { shouldEnableAppendOnlyContext } from "../config/append-only-context-mode";
 import type { ModelRegistry } from "../config/model-registry";
-import type { ResolvedModelRoleValue } from "../config/model-resolver";
+import { type ResolvedModelRoleValue, resolveModelRoleValue, resolveRoleSelection } from "../config/model-resolver";
 import { expandPromptTemplate, type PromptTemplate } from "../config/prompt-templates";
 import { buildServiceTierByFamily } from "../config/service-tier";
 import type { Settings, SkillsSettings } from "../config/settings";
@@ -164,6 +165,7 @@ import { listPlanFiles, readPlanFile } from "../plan-mode/plan-files";
 import type { PlanModeState } from "../plan-mode/state";
 import goalModeContextPrompt from "../prompts/goals/goal-mode-context.md" with { type: "text" };
 import goalTodoContextPrompt from "../prompts/goals/goal-todo-context.md" with { type: "text" };
+import summarizeToolChainPrompt from "../prompts/summarize-tool-chain.md" with { type: "text" };
 import autoContinuePrompt from "../prompts/system/auto-continue.md" with { type: "text" };
 import checkpointActiveNoticeTemplate from "../prompts/system/checkpoint-active-notice.md" with { type: "text" };
 import interruptedThinkingTemplate from "../prompts/system/interrupted-thinking.md" with { type: "text" };
@@ -182,6 +184,8 @@ import {
 	obfuscateProviderContext,
 } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import { dispatchAtAgentIfMatch } from "../task/at-agent-parser";
+import { discoverAgents } from "../task/discovery";
 import {
 	AUTO_THINKING,
 	type ConfiguredThinkingLevel,
@@ -209,6 +213,7 @@ import {
 import { supportsExternalThinking } from "../tools/think";
 import type { TodoPhase } from "../tools/todo";
 import { ToolError } from "../tools/tool-errors";
+import { LocalProbeCache, UsageCache } from "../usage-cache";
 import { parseCommandArgs } from "../utils/command-args";
 import type { EditMode } from "../utils/edit-mode";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
@@ -346,6 +351,7 @@ import { SessionStatsTracker, type SessionStatsTrackerHost } from "./session-sta
 import { SessionTools, type SessionToolsHost } from "./session-tools";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { skillPromptTitleInput } from "./skill-title-input";
+import { buildSummaryPrompt, type ChainRun, composeSummaryBlock, detectChainRuns } from "./tool-chain-summarizer";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
@@ -622,6 +628,10 @@ export class AgentSession {
 	#detachUsageBeforeQueueDequeue: (() => void) | undefined;
 	#detachUsageBeforeModelCall: (() => void) | undefined;
 
+	// Routing caches shared across the session.
+	#usageCache: UsageCache | undefined = undefined;
+	#localProbeCache: LocalProbeCache | undefined = undefined;
+
 	#transformContext: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
 	#onPayload: SimpleStreamOptions["onPayload"] | undefined;
 	#onResponse: SimpleStreamOptions["onResponse"] | undefined;
@@ -653,6 +663,10 @@ export class AgentSession {
 	#postPromptTasksPromise: Promise<void> | undefined = undefined;
 	#postPromptTasksResolve: (() => void) | undefined = undefined;
 	#postPromptTasksAbortController = new AbortController();
+
+	// Archived tool-chain runs keyed by stable runId for /expand.
+	#archivedChains = new Map<string, ChainRun>();
+	#compactingChain = false;
 
 	readonly #streamingEditGuard: StreamingEditGuard;
 	readonly #loopGuards: LoopGuards;
@@ -2031,6 +2045,32 @@ export class AgentSession {
 	 */
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void {
 		this.#emit({ type: "notice", level, message, source });
+	}
+
+	/**
+	 * Lazy-init the shared routing usage cache. The dispatch site
+	 * (TaskTool) primes it before resolving routing decisions.
+	 */
+	getUsageCache(): UsageCache {
+		if (!this.#usageCache) {
+			this.#usageCache = new UsageCache(() => this.fetchUsageReports(), {
+				settings: this.settings,
+			});
+		}
+		return this.#usageCache;
+	}
+
+	/**
+	 * Lazy-init the shared local-fallback probe cache.
+	 * Resolves provider base URLs through the model registry.
+	 */
+	getLocalProbeCache(): LocalProbeCache {
+		if (!this.#localProbeCache) {
+			this.#localProbeCache = new LocalProbeCache({
+				resolveBaseUrl: provider => this.#modelRegistry.getProviderBaseUrl?.(provider),
+			});
+		}
+		return this.#localProbeCache;
 	}
 
 	#recordToolExecutionStart(event: Extract<AgentEvent, { type: "tool_execution_start" }>): void {
@@ -5514,6 +5554,23 @@ export class AgentSession {
 			return true;
 		}
 
+		// Prompt-level `@<agent>` directive: dispatch to the agent via the
+		// existing `task` tool surface. See `task/at-agent-parser.ts` for
+		// parsing rules and the seam rationale. Only top-level user prompts
+		// (non-synthetic, not currently streaming) qualify.
+		if (!options?.synthetic) {
+			const dispatched = await this.#tryDispatchAtAgent(expandedText);
+			if (dispatched) return true;
+		}
+
+		// Compact any complete back-to-back tool-chain runs accumulated by the
+		// previous turn before sending out the next one. Synchronous on purpose:
+		// keeps the seam simple and avoids landing the summary mid-stream. See
+		// `#tryCompactChain` for the contract.
+		if (!options?.synthetic) {
+			await this.#tryCompactChain();
+		}
+
 		// Skip eager preludes when the user has already queued a directive
 		const hasPendingUserDirective = this.#toolChoiceQueue.inspect().includes("user-force");
 		const activeModel = this.agent.state.model;
@@ -6057,6 +6114,175 @@ export class AgentSession {
 			}
 			return ""; // Command was handled (with error)
 		}
+	}
+
+	/**
+	 * If `text` opens with a known `@<agent>` directive, dispatch via the
+	 * `task` tool's existing public surface and inject the result back into
+	 * the parent transcript as a single buffered block. Returns `true` when
+	 * the prompt was consumed by `@agent` dispatch, `false` otherwise.
+	 *
+	 * Recursion-depth enforcement and per-agent permission inheritance both
+	 * live inside `TaskTool.execute()` → `runSubprocess`; this method is a
+	 * thin re-route, never a re-implementation.
+	 */
+	async #tryDispatchAtAgent(text: string): Promise<boolean> {
+		const taskTool = this.getToolByName("task");
+		if (!taskTool) return false;
+
+		const cwd = this.sessionManager.getCwd();
+		const { agents } = await discoverAgents(cwd);
+		const knownAgents = new Set(agents.map(a => a.name));
+
+		const dispatcher = {
+			execute: async (toolCallId: string, params: unknown) => {
+				const result = await taskTool.execute(toolCallId, params);
+				return { content: result.content };
+			},
+		};
+
+		const toolCallId = `at-agent-${Snowflake.next()}`;
+		const outcome = await dispatchAtAgentIfMatch({
+			text,
+			knownAgents,
+			toolCallId,
+			dispatcher,
+		});
+		if (!outcome.matched) return false;
+
+		// Record the user's `@agent ...` message so the transcript reflects
+		// what was typed.
+		const userMessage: AgentMessage = {
+			role: "user",
+			content: [{ type: "text", text }],
+			attribution: "user",
+			timestamp: Date.now(),
+		};
+		this.agent.appendMessage(userMessage);
+		this.sessionManager.appendMessage(userMessage);
+
+		// Inject the sub-agent's result as a single buffered block. The result
+		// is buffered before injection; a future revision can stream tokens
+		// through.
+		const resultMessage: AgentMessage = {
+			role: "custom",
+			customType: "at-agent-result",
+			content: outcome.resultText,
+			display: true,
+			details: { agent: outcome.agent },
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
+		this.agent.appendMessage(resultMessage);
+		this.sessionManager.appendMessage(resultMessage);
+		return true;
+	}
+
+	/**
+	 * Compact the **first** complete back-to-back tool-chain run in
+	 * `agent.state.messages` whose tool-call count meets the configured
+	 * threshold. Replaces the run with a single synthetic
+	 * `tool-chain-summary` custom message and stores the original on the
+	 * session for `/expand <runId>` retrieval.
+	 *
+	 * Runs synchronously inside the next-assistant-turn boundary so the
+	 * compacted state is the one the model sees. The summarizer model is
+	 * resolved from `tool_chain.summary_model` (a `provider/id` literal) or
+	 * the cheap-tier role chain when the setting is null. Failures are
+	 * swallowed (logged and skipped) — compaction is best-effort and must
+	 * never break the user's turn.
+	 */
+	async #tryCompactChain(): Promise<void> {
+		if (this.#compactingChain) return;
+		const threshold = this.settings.get("tool_chain.threshold");
+		if (!Number.isFinite(threshold) || threshold <= 0) return;
+
+		const messages = this.agent.state.messages;
+		const runs = detectChainRuns(messages, { threshold });
+		const run = runs[0];
+		if (!run) return;
+
+		const model = await this.#resolveToolChainSummaryModel();
+		if (!model) return;
+		const apiKey = await this.#modelRegistry.getApiKey(model.model, this.sessionId);
+		if (!apiKey) return;
+
+		this.#compactingChain = true;
+		try {
+			const renderedPrompt = prompt.render(summarizeToolChainPrompt, { toolChain: buildSummaryPrompt(run) });
+
+			const startedAt = Date.now();
+			const response = await completeSimple(
+				model.model,
+				{
+					systemPrompt: [],
+					messages: [{ role: "user", content: renderedPrompt, timestamp: startedAt }],
+				},
+				{ apiKey, maxTokens: 600, disableReasoning: true },
+			);
+			if (response.stopReason === "error") {
+				logger.debug("tool-chain-summary: response error", {
+					stopReason: response.stopReason,
+					errorMessage: response.errorMessage,
+				});
+				return;
+			}
+			let summaryText = "";
+			for (const block of response.content) {
+				if (block.type === "text") summaryText += block.text;
+			}
+			summaryText = summaryText.trim();
+			if (!summaryText) return;
+
+			const block = composeSummaryBlock(run, summaryText, {
+				model: `${model.model.provider}/${model.model.id}`,
+				tokensIn: response.usage.input,
+				tokensOut: response.usage.output,
+				durationMs: Date.now() - startedAt,
+			});
+			this.#archivedChains.set(run.runId, run);
+			const next = [...messages.slice(0, run.startIndex), block.message, ...messages.slice(run.endIndex + 1)];
+			this.agent.replaceMessages(next);
+		} catch (err) {
+			logger.debug("tool-chain-summary: failed", {
+				error: err instanceof Error ? err.message : String(err),
+			});
+		} finally {
+			this.#compactingChain = false;
+		}
+	}
+
+	async #resolveToolChainSummaryModel(): Promise<{ model: Model<Api> } | undefined> {
+		const configured = this.settings.get("tool_chain.summary_model");
+		const available = this.#modelRegistry.getAvailable();
+		if (configured && configured.length > 0) {
+			const resolved = resolveModelRoleValue(configured, available, {
+				settings: this.settings,
+			});
+			if (resolved?.model) return { model: resolved.model };
+		}
+		const resolved = resolveRoleSelection(["smol"], this.settings, available);
+		if (resolved?.model) return { model: resolved.model };
+		return undefined;
+	}
+
+	/** Look up an archived chain run by id for `/expand <runId>`. */
+	getArchivedChain(runId: string): ChainRun | undefined {
+		return this.#archivedChains.get(runId);
+	}
+
+	/** List archived chain runs in insertion order (most recent last). */
+	listArchivedChains(): ChainRun[] {
+		return Array.from(this.#archivedChains.values());
+	}
+
+	/**
+	 * Test seam: archive a run without invoking the summarizer model. Used
+	 * by `/expand` integration tests; production callers go through
+	 * `#tryCompactChain`.
+	 */
+	archiveChainRunForTesting(run: ChainRun): void {
+		this.#archivedChains.set(run.runId, run);
 	}
 
 	/**

@@ -189,6 +189,10 @@ export class IndexedSessionStorage implements SessionStorage {
 		};
 	}
 
+	async stat(path: string): Promise<SessionStorageStat> {
+		return this.statSync(path);
+	}
+
 	listFilesSync(dir: string, pattern: string): string[] {
 		const prefix = dir.endsWith("/") ? dir : `${dir}/`;
 		const out: string[] = [];

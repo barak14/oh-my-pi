@@ -1322,6 +1322,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.statusLine.watchBranch(() => {
 			this.ui.requestRender();
 		});
+
+		// Subscription/quota cache refresh trigger. The editor top-border provider
+		// (installed in init) recomputes the quota segment on every paint, so a
+		// render request is all that's needed when the usage cache refreshes.
+		this.statusLine.watchUsage(() => {
+			this.ui.requestRender();
+		});
 	}
 
 	/** Reload the title-generation system prompt override for the provided working
@@ -4615,11 +4622,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#updateWelcomeLspServers(): void {
-		if (!this.#welcomeComponent) {
-			return;
+		const servers = this.#getWelcomeLspServers();
+		if (this.#welcomeComponent) {
+			this.#welcomeComponent.setLspServers(servers);
 		}
-
-		this.#welcomeComponent.setLspServers(this.#getWelcomeLspServers());
 		this.ui.requestRender();
 	}
 
@@ -4858,6 +4864,14 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
 		return this.#commandController.handleUsageCommand(reports);
+	}
+
+	handleQuotaCommand(): Promise<void> {
+		return this.#commandController.handleQuotaCommand();
+	}
+
+	handleBurnCommand(args: string): Promise<void> {
+		return this.#commandController.handleBurnCommand(args);
 	}
 
 	async handleChangelogCommand(showFull = false): Promise<void> {

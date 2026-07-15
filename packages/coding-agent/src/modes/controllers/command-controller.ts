@@ -49,6 +49,8 @@ import { formatActiveAccountLabel, limitMatchesActiveAccount } from "../../slash
 import { outputMeta } from "../../tools/output-meta";
 import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
 import { replaceTabs, truncateToWidth } from "../../tools/render-utils";
+import type { LocalProbeCache, UsageCache } from "../../usage-cache";
+import { renderQuotaDashboard } from "../../usage-cache/render-quota";
 import {
 	getChangelogPath,
 	parseChangelog,
@@ -559,6 +561,55 @@ export class CommandController {
 			usageModelSelectors,
 		);
 		this.ctx.presentCommandOutput([new Spacer(1), new Text(output, 1, 0)]);
+	}
+
+	async handleQuotaCommand(): Promise<void> {
+		const sessionAny = this.ctx.session as {
+			fetchUsageReports?: () => Promise<UsageReport[] | null>;
+			getUsageCache?: () => UsageCache;
+			getLocalProbeCache?: () => LocalProbeCache;
+		};
+
+		let reports: UsageReport[] = [];
+		if (sessionAny.fetchUsageReports) {
+			try {
+				reports = (await sessionAny.fetchUsageReports()) ?? [];
+			} catch {
+				reports = [];
+			}
+		}
+
+		const markdown = renderQuotaDashboard({
+			reports,
+			settings: this.ctx.settings,
+			usageCache: sessionAny.getUsageCache?.(),
+			probeCache: sessionAny.getLocalProbeCache?.(),
+		});
+
+		this.ctx.chatContainer.addChild(new Spacer(1));
+		this.ctx.chatContainer.addChild(new Markdown(markdown, 1, 1, getMarkdownTheme()));
+		this.ctx.ui.requestRender();
+	}
+
+	async handleBurnCommand(args: string): Promise<void> {
+		const trimmed = args.trim();
+
+		if (trimmed === "" || trimmed === "on") {
+			this.ctx.settings.override("routing.policy", "off");
+			this.ctx.showStatus(
+				"[router] quota routing disabled for this session — primary chain entry will be used regardless of utilisation.",
+			);
+			return;
+		}
+
+		if (trimmed === "off" || trimmed === "restore") {
+			this.ctx.settings.clearOverride("routing.policy");
+			const restored = this.ctx.settings.get("routing.policy");
+			this.ctx.showStatus(`[router] quota routing restored to \`${restored}\` policy.`);
+			return;
+		}
+
+		this.ctx.showWarning("Usage: `/burn` (disable for session) or `/burn off` (restore default policy).");
 	}
 
 	async handleChangelogCommand(showFull = false): Promise<void> {

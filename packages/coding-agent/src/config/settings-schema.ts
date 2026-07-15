@@ -255,6 +255,7 @@ export type StatusLineSegmentId =
 	| "cache_hit"
 	| "session_name"
 	| "usage"
+	| "quota"
 	| "collab";
 
 /** Submenu choice metadata. */
@@ -390,11 +391,84 @@ export interface ModelTagsSettings {
 	[key: string]: ModelTagDef;
 }
 
+// ─── Routing types ─────────────────────────────────────────────────────────
+
+/**
+ * Policy controlling what happens when a provider's worst utilisation
+ * bucket crosses a tier:
+ *
+ * - `warn`     — emit a `[router]` chat notice on dispatch, continue with
+ *                primary. Default.
+ * - `confirm`  — fire the `ask` tool with options (continue / fall to next
+ *                / fall to local / disable for session). Choice persists
+ *                until the operative window resets. 30s timeout =
+ *                continue with primary.
+ * - `auto`     — silent fall-through: skip any chain entry whose worst
+ *                bucket has crossed the `confirm` tier; pick first viable.
+ * - `off`      — quota routing disabled; always use primary.
+ */
+export const ROUTING_POLICIES = ["warn", "confirm", "auto", "off"] as const;
+export type RoutingPolicy = (typeof ROUTING_POLICIES)[number];
+
+/**
+ * Three-tier threshold band for a single bucket. Stored as fractions
+ * (0..1). Effective tier per provider = highest tier any bucket has crossed.
+ */
+export interface RouterTierThresholds {
+	warn: number;
+	advise: number;
+	confirm: number;
+}
+
+/**
+ * Default tier table. Keys
+ * mirror the `limit.id` field emitted by `packages/ai/src/usage/*.ts`
+ * fetchers — stable, fetcher-controlled, no normalisation needed. Users
+ * override individual buckets via `routing.bucketThresholds`.
+ *
+ * Tuning: load-bearing buckets (week-scoped) are stricter than buckets
+ * that reset quickly (5h-scoped), since burning a week's quota is
+ * harder to recover from than burning a 5h window.
+ */
+export const DEFAULT_BUCKET_THRESHOLDS: Record<string, RouterTierThresholds> = {
+	// Anthropic — claude.ts emits these limit IDs
+	"anthropic:7d:opus": { warn: 0.6, advise: 0.75, confirm: 0.88 },
+	"anthropic:7d:sonnet": { warn: 0.65, advise: 0.78, confirm: 0.9 },
+	"anthropic:7d": { warn: 0.65, advise: 0.78, confirm: 0.9 },
+	"anthropic:5h": { warn: 0.8, advise: 0.9, confirm: 0.97 },
+
+	// OpenAI Codex — openai-codex.ts emits primary/secondary
+	"openai-codex:secondary": { warn: 0.65, advise: 0.78, confirm: 0.9 },
+	"openai-codex:primary": { warn: 0.8, advise: 0.9, confirm: 0.97 },
+
+	// GitHub Copilot — github-copilot.ts emits these limit IDs
+	"copilot:premium_interactions": { warn: 0.7, advise: 0.85, confirm: 0.95 },
+	"copilot:premium": { warn: 0.7, advise: 0.85, confirm: 0.95 },
+	"copilot:chat": { warn: 0.75, advise: 0.85, confirm: 0.95 },
+	"copilot:completions": { warn: 0.75, advise: 0.85, confirm: 0.95 },
+};
+
+/** Fallback for unrecognised buckets. */
+export const DEFAULT_TIER_THRESHOLDS: RouterTierThresholds = {
+	warn: 0.75,
+	advise: 0.85,
+	confirm: 0.95,
+};
+
+/** ms — how often the usage cache refreshes provider utilisation. */
+export const DEFAULT_USAGE_CACHE_TTL_MS = 60_000;
+
+/** ms — how long the `confirm` policy waits before defaulting to "continue with primary". */
+export const DEFAULT_CONFIRM_TIMEOUT_MS = 30_000;
+
 // Typed defaults for array/record settings — named constants avoid `as` casts
 // under `as const` while still letting SettingValue infer the correct element type.
 const EMPTY_STRING_ARRAY: string[] = [];
-const EMPTY_STRING_RECORD: Record<string, string> = {};
+const EMPTY_MODEL_ROLES_RECORD: Record<string, string | string[]> = {};
+const EMPTY_ROLE_POLICY_RECORD: Record<string, RoutingPolicy> = {};
+const EMPTY_BUCKET_THRESHOLDS_RECORD: Record<string, RouterTierThresholds> = {};
 const EMPTY_NUMBER_RECORD: Record<string, number> = {};
+const EMPTY_STRING_RECORD: Record<string, string> = {};
 const DEFAULT_CYCLE_ORDER: string[] = ["smol", "default", "slow"];
 const DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS: string[] = ["hub"];
 const EMPTY_MODEL_TAGS_RECORD: ModelTagsSettings = {};
@@ -634,6 +708,18 @@ export const SETTINGS_SCHEMA = {
 		},
 	},
 
+	"auth.accountScope": {
+		type: "record",
+		default: EMPTY_STRING_RECORD,
+		ui: {
+			tab: "providers",
+			group: "Services",
+			label: "Account Isolation",
+			description:
+				"Pin a provider id (for example \"anthropic\") to a single logged-in account, given as its account email (or account/project id). While set, that provider only uses the matching OAuth account — never another logged-in account's quota — and fails loudly if it is unavailable. Set it under a project's .omp/settings.yml to isolate that project; omitted providers keep the default pooled / round-robin behavior.",
+		},
+	},
+
 	disabledExtensions: { type: "array", default: EMPTY_STRING_ARRAY },
 
 	modelRoleStorage: {
@@ -660,13 +746,71 @@ export const SETTINGS_SCHEMA = {
 		},
 	},
 
-	modelRoles: { type: "record", default: EMPTY_STRING_RECORD },
+	modelRoles: { type: "record", default: EMPTY_MODEL_ROLES_RECORD },
 
 	modelTags: { type: "record", default: EMPTY_MODEL_TAGS_RECORD },
 
 	modelProviderOrder: { type: "array", default: EMPTY_STRING_ARRAY },
 
 	cycleOrder: { type: "array", default: DEFAULT_CYCLE_ORDER },
+
+	// ────────────────────────────────────────────────────────────────────────
+	// Usage-aware model routing
+	// ────────────────────────────────────────────────────────────────────────
+
+	"routing.policy": {
+		type: "enum",
+		values: ROUTING_POLICIES,
+		default: "warn",
+		ui: {
+			tab: "model",
+			group: "Retry & Fallback",
+			label: "Routing Policy",
+			description:
+				"What happens when a provider's worst utilisation bucket crosses a tier. `warn` emits a chat notice and continues; `confirm` asks via the ask tool; `auto` silently skips throttled providers; `off` disables quota routing.",
+			options: [
+				{ value: "warn", label: "Warn", description: "Notice only — keep using primary" },
+				{ value: "confirm", label: "Confirm", description: "Ask before falling to next chain entry" },
+				{ value: "auto", label: "Auto", description: "Silently skip throttled providers" },
+				{ value: "off", label: "Off", description: "Disable quota-aware routing" },
+			],
+		},
+	},
+
+	"routing.policyPerRole": {
+		type: "record",
+		default: EMPTY_ROLE_POLICY_RECORD,
+	},
+
+	"routing.tierThresholds.warn": {
+		type: "number",
+		default: DEFAULT_TIER_THRESHOLDS.warn,
+	},
+
+	"routing.tierThresholds.advise": {
+		type: "number",
+		default: DEFAULT_TIER_THRESHOLDS.advise,
+	},
+
+	"routing.tierThresholds.confirm": {
+		type: "number",
+		default: DEFAULT_TIER_THRESHOLDS.confirm,
+	},
+
+	"routing.bucketThresholds": {
+		type: "record",
+		default: EMPTY_BUCKET_THRESHOLDS_RECORD,
+	},
+
+	"routing.confirmTimeoutMs": {
+		type: "number",
+		default: DEFAULT_CONFIRM_TIMEOUT_MS,
+	},
+
+	"routing.usageCacheTtlMs": {
+		type: "number",
+		default: DEFAULT_USAGE_CACHE_TTL_MS,
+	},
 
 	// ────────────────────────────────────────────────────────────────────────
 	// Appearance
@@ -3679,14 +3823,27 @@ export const SETTINGS_SCHEMA = {
 		},
 	},
 
+	"lsp.writethroughTimeoutMs": {
+		type: "number",
+		default: 30000,
+		ui: {
+			tab: "files",
+			group: "LSP",
+			label: "Writethrough Timeout (ms)",
+			description:
+				"Maximum time the post-edit LSP writethrough waits for fresh diagnostics before giving up. Bump higher for large monorepos where tsserver re-analysis exceeds the default. Override per-process with OMP_LSP_WRITETHROUGH_TIMEOUT_MS.",
+		},
+	},
+
 	"lsp.diagnosticsOnEdit": {
 		type: "boolean",
-		default: false,
+		default: true,
 		ui: {
 			tab: "files",
 			group: "LSP",
 			label: "Diagnostics on Edit",
-			description: "Return LSP diagnostics after editing code files",
+			description:
+				"Return LSP diagnostics after the edit tool writes a file. Combined with `lsp.writethroughTimeoutMs`, gives the agent the post-edit blast radius (own diagnostics + importer fan-out) before declaring done. Disable for sessions where diagnostic overhead matters more than catching cascading errors.",
 		},
 	},
 
@@ -5871,6 +6028,14 @@ export const SETTINGS_SCHEMA = {
 	"thinkingBudgets.xhigh": { type: "number", default: 32768 },
 
 	"thinkingBudgets.max": { type: "number", default: 32768 },
+
+	// Replace ≥N consecutive tool-call/result
+	// runs with a model-generated digest. Threshold default mirrors goose's
+	// useful starting point; summary_model resolves via the cheap-tier role
+	// chain when null.
+	"tool_chain.threshold": { type: "number", default: 10 },
+
+	"tool_chain.summary_model": { type: "string", default: undefined },
 } as const;
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -6162,7 +6327,7 @@ export interface GroupTypeMap {
 	statusLine: StatusLineSettings;
 	thinkingBudgets: ThinkingBudgetsSettings;
 	stt: SttSettings;
-	modelRoles: Record<string, string>;
+	modelRoles: Record<string, string | string[]>;
 	modelTags: ModelTagsSettings;
 	cycleOrder: string[];
 	shellMinimizer: ShellMinimizerSettings;

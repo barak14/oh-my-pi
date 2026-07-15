@@ -702,7 +702,6 @@ export class SelectorController {
 					setImageProviderOrder(value.filter((entry): entry is string => typeof entry === "string"));
 				}
 				break;
-
 			// MCP update injection - live subscribe/unsubscribe
 			case "mcp.notifications":
 				this.ctx.mcpManager?.setNotificationsEnabled(value as boolean);

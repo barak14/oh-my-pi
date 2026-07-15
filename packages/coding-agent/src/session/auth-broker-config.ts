@@ -32,6 +32,7 @@ import {
 import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { getAgentDir } from "@oh-my-pi/pi-utils";
 import { resolveConfigValue } from "../config/resolve-config-value";
+import { settings } from "../config/settings";
 import type { AuthStorage } from "./auth-storage";
 
 export { type AuthBrokerClientConfig, getAuthBrokerTokenFilePath };
@@ -75,6 +76,23 @@ export function resolveAuthBrokerConfig(): Promise<AuthBrokerClientConfig | null
 }
 
 /**
+ * Resolve the account-isolation pin for `provider` from the (cwd-scoped)
+ * settings singleton. `auth.accountScope` maps a provider id to the account
+ * (login email, or account/project id) a project restricts its OAuth pool to.
+ * Read lazily — this runs during credential resolution, long after
+ * `Settings.init()` — and defensively: the `settings` proxy throws before
+ * init, in which case nothing is pinned.
+ */
+function resolveAccountScope(provider: string): string | undefined {
+	try {
+		const value = settings.get("auth.accountScope")?.[provider];
+		return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
  * Create an AuthStorage instance, using the broker when configured and falling
  * back to the local SQLite store otherwise. Delegates to the shared resolver in
  * pi-ai so the CLI, subagents, and the catalog generator all see the same
@@ -84,12 +102,13 @@ export function resolveAuthBrokerConfig(): Promise<AuthBrokerClientConfig | null
  */
 export function discoverAuthStorage(
 	agentDir: string = getAgentDir(),
-	options?: Omit<DiscoverAuthStorageOptions, "agentDir" | "configValueResolver">,
+	options?: Omit<DiscoverAuthStorageOptions, "agentDir" | "configValueResolver" | "accountScopeResolver">,
 ): Promise<AuthStorage> {
 	return discoverAuthStorageShared({
 		...options,
 		agentDir,
 		configValueResolver: resolveConfigValue,
+		accountScopeResolver: resolveAccountScope,
 	});
 }
 
