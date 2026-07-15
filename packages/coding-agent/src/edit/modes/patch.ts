@@ -13,6 +13,7 @@ import { isEnoent } from "@oh-my-pi/pi-utils";
 import {
 	type FileDiagnosticsResult,
 	flushLspWritethroughBatch,
+	formatDiagnosticsForAgent,
 	type WritethroughCallback,
 	type WritethroughDeferredHandle,
 } from "../../lsp";
@@ -1963,7 +1964,7 @@ export async function executePatchSingle(
 	const newText = result.change.type !== "delete" ? result.change.newContent : undefined;
 
 	return {
-		content: [{ type: "text", text: resultText }],
+		content: [{ type: "text", text: `${resultText}${formatDiagnosticsForAgent(mergedDiagnostics)}` }],
 		details: pruneOversizedEditSnapshots({
 			diff: diffResult.diff,
 			// When the patch moves the file, anchor the diff to the destination

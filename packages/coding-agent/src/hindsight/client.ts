@@ -665,6 +665,7 @@ function safeJsonParse(text: string): unknown {
 		return null;
 	}
 }
+
 export function createHindsightClient(config: HindsightConfig & { hindsightApiUrl: string }): HindsightApi {
 	return new HindsightApi({
 		baseUrl: config.hindsightApiUrl,

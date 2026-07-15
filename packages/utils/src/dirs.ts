@@ -610,6 +610,11 @@ export function getSshControlDir(): string {
 	return dirs.rootSubdir("ssh-control", "state");
 }
 
+/** Get the graphify watcher PID directory (~/.omp/graphify-watch). */
+export function getGraphifyWatchDir(): string {
+	return dirs.rootSubdir("graphify-watch", "state");
+}
+
 /** Get the remote host info directory (~/.omp/remote-host). */
 export function getRemoteHostDir(): string {
 	return dirs.rootSubdir("remote-host", "data");
@@ -707,6 +712,14 @@ export function getFastembedRuntimeDir(): string {
 /** Get the natives directory (~/.omp/natives). */
 export function getNativesDir(): string {
 	return dirs.rootSubdir("natives", "cache");
+}
+
+/** Get the LSP scratch working-directory root (~/.omp/cache/lsp-scratch).
+ *  Servers configured with `spawnInScratchCwd` run here instead of the
+ *  workspace root so toolchain artifacts (e.g. Roslyn MSBuild `*.binlog`
+ *  dirs) never land in the user's repo. */
+export function getLspScratchDir(): string {
+	return dirs.rootSubdir(path.join("cache", "lsp-scratch"), "cache");
 }
 
 /** Get the stats database path (~/.omp/stats.db). */

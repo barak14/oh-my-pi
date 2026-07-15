@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createLspWritethrough, type FileDiagnosticsResult, FileFormatResult } from "@oh-my-pi/pi-coding-agent/lsp";
+import {
+	createLspWritethrough,
+	type FileDiagnosticsResult,
+	FileFormatResult,
+	formatDiagnosticsForAgent,
+} from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import type { Diagnostic, LinterClient, LspClient, ServerConfig } from "@oh-my-pi/pi-coding-agent/lsp/types";
@@ -49,6 +54,8 @@ function createClient(cwd: string, config: ServerConfig): LspClient {
 		requestId: 0,
 		diagnostics: new EquivalentUriMap(),
 		diagnosticsVersion: 0,
+		hasReceivedPushDiagnostics: false,
+		pullResultIds: new Map(),
 		openFiles: new Map(),
 		pendingRequests: new Map(),
 		messageBuffer: new Uint8Array(),
@@ -700,5 +707,86 @@ describe("LSP diagnostics freshness", () => {
 		} finally {
 			orphanDir.removeSync();
 		}
+	});
+
+	it("stamps indexing servers on the result and renders the trailer", async () => {
+		const filePath = path.join(tempDir.path(), "example.ts");
+		const uri = fileToUri(filePath);
+		const client = createClient(tempDir.path(), TEST_SERVER);
+		client.openFiles.set(uri, { version: 1, languageId: "typescript" });
+		client.activeProgressTokens.add("build/42");
+
+		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["test-lsp", TEST_SERVER]]);
+		vi.spyOn(lspClient, "getOrCreateClient").mockResolvedValue(client);
+		vi.spyOn(lspClient, "syncContent").mockImplementation(async (mockClient, syncedFilePath) => {
+			const syncedUri = fileToUri(syncedFilePath);
+			mockClient.openFiles.set(syncedUri, { version: 1, languageId: "typescript" });
+		});
+		vi.spyOn(lspClient, "notifySaved").mockImplementation(async mockClient => {
+			publishDiagnostics(
+				mockClient,
+				uri,
+				[createDiagnostic("boom")],
+				mockClient.openFiles.get(uri)?.version ?? null,
+			);
+		});
+
+		const writethrough = createLspWritethrough(tempDir.path(), { enableFormat: false, enableDiagnostics: true });
+		const result = await writethrough(filePath, "export const value = 1;\n");
+
+		expect(result?.indexing).toEqual(["test-lsp"]);
+		expect(formatDiagnosticsForAgent(result)).toContain(
+			"test-lsp: still indexing — diagnostics may be incomplete; they refresh automatically. Do not reload.",
+		);
+	});
+
+	it("omits the indexing stamp when no progress is active", async () => {
+		const filePath = path.join(tempDir.path(), "example.ts");
+		const uri = fileToUri(filePath);
+		const client = createClient(tempDir.path(), TEST_SERVER);
+		client.openFiles.set(uri, { version: 1, languageId: "typescript" });
+
+		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["test-lsp", TEST_SERVER]]);
+		vi.spyOn(lspClient, "getOrCreateClient").mockResolvedValue(client);
+		vi.spyOn(lspClient, "syncContent").mockImplementation(async (mockClient, syncedFilePath) => {
+			const syncedUri = fileToUri(syncedFilePath);
+			mockClient.openFiles.set(syncedUri, { version: 1, languageId: "typescript" });
+		});
+		vi.spyOn(lspClient, "notifySaved").mockImplementation(async mockClient => {
+			publishDiagnostics(mockClient, uri, [], mockClient.openFiles.get(uri)?.version ?? null);
+		});
+
+		const writethrough = createLspWritethrough(tempDir.path(), { enableFormat: false, enableDiagnostics: true });
+		const result = await writethrough(filePath, "export const value = 1;\n");
+
+		expect(result).toBeDefined();
+		expect(result?.indexing).toBeUndefined();
+		expect(formatDiagnosticsForAgent(result)).not.toContain("still indexing");
+	});
+
+	describe("waitForIndexingSettled", () => {
+		it("returns once tokens drain, before the bound", async () => {
+			const client = createClient(tempDir.path(), TEST_SERVER);
+			client.activeProgressTokens.add("t");
+			const clock = new VirtualClock(Date.now());
+			installVirtualTime(clock);
+			// drain the token after 2s of virtual time
+			clock.in(2_000, () => client.activeProgressTokens.delete("t"));
+
+			const settled = await lspClient.waitForIndexingSettled([client], 60_000);
+			expect(settled).toBe(true);
+		});
+
+		it("gives up at the bound with tokens still active", async () => {
+			const client = createClient(tempDir.path(), TEST_SERVER);
+			client.activeProgressTokens.add("t");
+			const clock = new VirtualClock(Date.now());
+			installVirtualTime(clock);
+
+			const settled = await lspClient.waitForIndexingSettled([client], 60_000);
+			expect(settled).toBe(false);
+		});
 	});
 });

@@ -710,27 +710,108 @@ export async function discoverExtensionModulePaths(_ctx: LoadContext, dir: strin
 	for (const preferredPath of preferredIndexBySubdir.values()) {
 		discovered.add(path.join(dir, preferredPath));
 	}
+
+	// Symlinked subdirectories are not traversed by the native glob; pick them
+	// up explicitly so e.g. `~/.omp/agent/extensions/my-ext -> /dev/checkout`
+	// works the same as a real directory entry.
+	const symlinkedSubdirs = await enumerateExtensionSymlinkSubdirs(dir);
+	for (const subdirName of symlinkedSubdirs) {
+		if (subdirsWithDeclaredExtensions.has(subdirName)) continue;
+		const subdirPath = path.join(dir, subdirName);
+		const packageJsonPath = path.join(subdirPath, "package.json");
+		const manifest = await readExtensionModuleManifest(_ctx, packageJsonPath);
+		const declaredExtensions =
+			manifest?.extensions?.filter((extPath): extPath is string => typeof extPath === "string") ?? [];
+		if (declaredExtensions.length > 0) {
+			subdirsWithDeclaredExtensions.add(subdirName);
+			for (const extPath of declaredExtensions) {
+				let resolvedExtPath = path.resolve(subdirPath, extPath);
+				const subEntries = await readDirEntries(resolvedExtPath);
+				if (subEntries.length !== 0) {
+					const indexName = subEntries.find(
+						e => e.isFile() && (e.name === "index.ts" || e.name === "index.js"),
+					)?.name;
+					resolvedExtPath = indexName ? path.join(resolvedExtPath, indexName) : resolvedExtPath;
+				}
+				const content = await readFile(resolvedExtPath);
+				if (content !== null) discovered.add(resolvedExtPath);
+			}
+			continue;
+		}
+		for (const indexName of ["index.ts", "index.js"]) {
+			const candidate = path.join(subdirPath, indexName);
+			const content = await readFile(candidate);
+			if (content !== null) {
+				discovered.add(candidate);
+				break;
+			}
+		}
+	}
+
 	return [...discovered];
 }
 
+async function enumerateExtensionSymlinkSubdirs(dir: string): Promise<string[]> {
+	let entries: fs.Dirent[];
+	try {
+		entries = await fs.promises.readdir(dir, { withFileTypes: true });
+	} catch {
+		return [];
+	}
+	const symlinks = entries.filter(entry => entry.isSymbolicLink() && !entry.name.startsWith("."));
+	if (symlinks.length === 0) return [];
+	const resolved: string[] = [];
+	await Promise.all(
+		symlinks.map(async entry => {
+			try {
+				const stat = await fs.promises.stat(path.join(dir, entry.name));
+				if (stat.isDirectory()) resolved.push(entry.name);
+			} catch {
+				// Broken symlink; ignore.
+			}
+		}),
+	);
+	return resolved;
+}
+
 /**
- * Derive a stable extension name from a path.
+ * Generic entry-file stems that don't identify an extension by themselves.
+ * For the conventional `<pkg>/index.ts` and `<pkg>/src/extension.ts` layouts the
+ * module name must come from the owning package directory, not the filename —
+ * otherwise every package using that layout collides on `index`/`extension` and
+ * the loser is shadowed (never loaded, so its commands never register).
+ */
+const GENERIC_ENTRY_STEMS = new Set(["index", "extension"]);
+
+/**
+ * Build/source container directories skipped when climbing toward the owning
+ * package directory, so `<pkg>/src/extension.ts` resolves to `<pkg>`.
+ */
+const GENERIC_CONTAINER_DIRS = new Set(["src", "dist", "lib", "build", "out", "esm", "cjs"]);
+
+/**
+ * Derive a stable, collision-resistant extension name from its entry path.
+ *
+ * A meaningfully-named entry file wins (`foo.ts` -> `foo`). A generic
+ * `index`/`extension` entry instead takes the name of the nearest owning
+ * directory, skipping build/source containers — so packages laid out as
+ * `<pkg>/src/extension.ts` are named after `<pkg>` and no longer shadow each
+ * other on the shared name `extension`.
  */
 export function getExtensionNameFromPath(extensionPath: string): string {
-	const base = extensionPath.replace(/\\/g, "/").split("/").pop() ?? extensionPath;
+	const segments = extensionPath.replace(/\\/g, "/").split("/").filter(Boolean);
+	if (segments.length === 0) return extensionPath;
 
-	if (base === "index.ts" || base === "index.js") {
-		const parts = extensionPath.replace(/\\/g, "/").split("/");
-		const parent = parts[parts.length - 2];
-		return parent ?? base;
-	}
-
+	const base = segments[segments.length - 1];
 	const dot = base.lastIndexOf(".");
-	if (dot > 0) {
-		return base.slice(0, dot);
-	}
+	const stem = dot > 0 ? base.slice(0, dot) : base;
 
-	return base;
+	if (!GENERIC_ENTRY_STEMS.has(stem)) return stem;
+
+	// Generic entry file: climb past build/source containers to the owning dir.
+	let idx = segments.length - 2;
+	while (idx >= 0 && GENERIC_CONTAINER_DIRS.has(segments[idx])) idx -= 1;
+	return idx >= 0 ? segments[idx] : stem;
 }
 
 /**

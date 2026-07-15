@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import { resetServiceIndexCache } from "@oh-my-pi/pi-coding-agent/lsp/protocol/services/index-cache";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -28,7 +29,7 @@ async function write(rel: string, body: string): Promise<void> {
 }
 
 function toolFor(): LspTool {
-	return new LspTool({ cwd } as ToolSession);
+	return new LspTool({ cwd, settings: Settings.isolated() } as ToolSession);
 }
 
 function asText(result: { content: Array<{ type: string; text?: string }> }): string {

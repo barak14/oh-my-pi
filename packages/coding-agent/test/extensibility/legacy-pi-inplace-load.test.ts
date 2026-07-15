@@ -725,6 +725,26 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		expect(mod.css).toBe(".x{color:red}");
 	});
 
+	it("delivers a relatively-imported .md asset as text instead of compiling it as code", async () => {
+		const markdown = "# Heading\n\n- bullet item\n\nInline `code`, **bold**, and a [link](https://x).\n";
+		const dir = await writePackage({
+			"package.json": JSON.stringify({ name: "md-asset-ext", version: "1.0.0" }),
+			"prompt.md": markdown,
+			"index.ts": [
+				'import promptText from "./prompt.md" with { type: "text" };',
+				"export const prompt = promptText;",
+				"export default function (pi) { void pi; }",
+			].join("\n"),
+		});
+
+		// Regression: the onLoad graph hook used to pull prompt.md into its filter
+		// and force getLoader()'s "js" fallback, so Bun compiled the markdown as
+		// JavaScript ("N errors building prompt.md"). Asset imports must keep Bun's
+		// native text loader so the `with { type: "text" }` attribute is honored.
+		const mod = (await loadLegacyPiModule(path.join(dir, "index.ts"))) as { prompt: string };
+		expect(mod.prompt).toBe(markdown);
+	});
+
 	it("leaves JSON import-attribute targets on Bun's native loader", async () => {
 		const dir = await writePackage({
 			"package.json": JSON.stringify({ name: "json-import-ext", version: "1.0.0" }),

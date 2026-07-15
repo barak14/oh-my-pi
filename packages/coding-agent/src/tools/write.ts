@@ -584,6 +584,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const enableLsp = session.enableLsp ?? true;
 		const enableFormat = enableLsp && session.settings.get("lsp.formatOnWrite");
 		const enableDiagnostics = enableLsp && session.settings.get("lsp.diagnosticsOnWrite");
+		const timeoutMs = enableLsp
+			? (session.settings.get("lsp.writethroughTimeoutMs") as number | undefined)
+			: undefined;
 		const dedup = enableDiagnostics && session.settings.get("lsp.diagnosticsDeduplicate");
 		this.#deferredDiagnostics =
 			enableDiagnostics && session.queueDeferredDiagnostics ? new DeferredDiagnostics(session, dedup) : undefined;
@@ -594,6 +597,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					transformDiagnostics: dedup
 						? (path, result) => getDiagnosticsLedger(session).reduce(path, result)
 						: undefined,
+					timeoutMs,
 				})
 			: writethroughNoop;
 		this.description = prompt.render(writeDescription);

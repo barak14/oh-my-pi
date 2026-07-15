@@ -2322,7 +2322,10 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 					synchronousSourceUpgraded = !synchronousSourcePaths.has(resolved);
 					synchronousSourcePaths.add(resolved);
 				}
-				if (resolved) {
+				// Skip asset imports (.md/.json/.css/…): they carry no legacy
+				// specifiers to rewrite and must keep Bun's native loader +
+				// import attribute rather than getLoader()'s "js" fallback.
+				if (resolved && hasSourceModuleExtension(resolved)) {
 					const queuedCacheBust = queuedCacheBustResolvedImports.get(resolved) ?? false;
 					const mergedCacheBust = queuedCacheBust || nextCacheBustResolvedImports;
 					queuedCacheBustResolvedImports.set(resolved, mergedCacheBust);

@@ -126,9 +126,8 @@ export class DapClient {
 			detached: true,
 		});
 		const client = new DapClient(adapter, cwd, proc);
-		proc.exited.then(() => {
-			client.#handleProcessExit();
-		});
+		const onDapProcExit = () => client.#handleProcessExit();
+		proc.exited.then(onDapProcExit, onDapProcExit);
 		void client.#startMessageReader();
 		return client;
 	}
@@ -262,7 +261,8 @@ export class DapClient {
 			await waitForCondition(() => isUnixSocketReady(socketPath), timeoutMs, proc);
 			const { readable, writeSink, socket } = await connectSocket({ unix: socketPath }, timeoutMs);
 			const client = new DapClient(adapter, cwd, proc, { readable, writeSink, socket });
-			proc.exited.then(() => client.#handleProcessExit());
+			const onSocketProcExit = () => client.#handleProcessExit();
+			proc.exited.then(onSocketProcExit, onSocketProcExit);
 			void client.#startMessageReader();
 			return client;
 		} catch (error) {
@@ -323,7 +323,8 @@ export class DapClient {
 			const rawSocket = await Promise.race([connPromise, timeoutPromise]);
 			const { readable, writeSink, socket } = wrapBunSocket(rawSocket);
 			const client = new DapClient(adapter, cwd, proc, { readable, writeSink, socket });
-			proc.exited.then(() => client.#handleProcessExit());
+			const onClientAddrProcExit = () => client.#handleProcessExit();
+			proc.exited.then(onClientAddrProcExit, onClientAddrProcExit);
 			void client.#startMessageReader();
 			return client;
 		} catch (error) {

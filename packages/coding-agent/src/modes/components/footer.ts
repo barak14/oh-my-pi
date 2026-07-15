@@ -148,12 +148,17 @@ export class FooterComponent implements Component {
 			}
 		}
 
-		// Build stats line
+		// Build stats line. The ↑↓RW totals are lifetime sums across every assistant turn —
+		// with prompt caching they multi-count the cached prefix on each turn, so for the live
+		// "what's currently in the model's context" number, look at `ctx` (and the percent).
 		const statsParts = [];
 		if (totalInput) statsParts.push(`↑${formatNumber(totalInput)}`);
 		if (totalOutput) statsParts.push(`↓${formatNumber(totalOutput)}`);
 		if (totalCacheRead) statsParts.push(`R${formatNumber(totalCacheRead)}`);
 		if (totalCacheWrite) statsParts.push(`W${formatNumber(totalCacheWrite)}`);
+		if (contextUsage?.tokens != null && contextUsage.tokens > 0) {
+			statsParts.push(`ctx ${formatNumber(contextUsage.tokens)}`);
+		}
 
 		// Show billing summary with subscription and premium-request indicators
 		const usingSubscription = state.model ? this.session.modelRegistry.isUsingOAuth(state.model) : false;

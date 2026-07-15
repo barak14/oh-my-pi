@@ -2133,6 +2133,18 @@ function resolveToolForCall(
 }
 
 /**
+ * A tool call naming something outside the advertised set is almost always a
+ * hallucinated name, so the error names the alternatives the model could have
+ * called instead (sorted for deterministic assertions/diffs).
+ */
+function toolNotFoundError(name: string, tools: AgentTool<any>[] | undefined): Error {
+	const availableNames = (tools ?? []).map(t => t.name).sort((a, b) => a.localeCompare(b));
+	const suffix =
+		availableNames.length > 0 ? ` Available tools: ${availableNames.join(", ")}.` : " No tools are available.";
+	return new Error(`Tool "${name}" not found.${suffix}`);
+}
+
+/**
  * Pre-dispatch phase for every pending tool call on `assistantMessage`, run in
  * call order: intent extraction, argument validation, and the `beforeToolCall`
  * hook. A hook `args` revision is revalidated against the tool schema and
@@ -2175,7 +2187,7 @@ async function prepareToolCallDispatch(
 		}
 		const validate = (args: Record<string, unknown>): Record<string, unknown> | undefined => {
 			try {
-				if (!tool) throw new Error(`Tool ${toolCall.name} not found`);
+				if (!tool) throw toolNotFoundError(toolCall.name, context.tools);
 				return validateToolArguments(tool, { ...toolCall, arguments: args });
 			} catch (validationError) {
 				if (tool?.lenientArgValidation) {
@@ -2497,7 +2509,7 @@ async function executeToolCalls(
 
 		await runInActiveSpan(toolSpan, async () => {
 			try {
-				if (!tool) throw new Error(`Tool ${toolCall.name} not found`);
+				if (!tool) throw toolNotFoundError(toolCall.name, tools);
 				if (record.signal.aborted) {
 					result = createToolSignalAbortedResult(record.signal);
 					isError = true;

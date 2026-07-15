@@ -121,7 +121,14 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 		result.addDir = [...(result.addDir ?? []), value];
 	},
 	"--mode": (result, value) => {
-		if (value === "text" || value === "json" || value === "rpc" || value === "acp" || value === "rpc-ui") {
+		if (
+			value === "text" ||
+			value === "json" ||
+			value === "rpc" ||
+			value === "acp" ||
+			value === "rpc-ui" ||
+			value === "serve"
+		) {
 			result.mode = value;
 		}
 	},
@@ -233,6 +240,20 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 			});
 		}
 	},
+	"--port": (result, value, deps) => {
+		const port = Number(value);
+		if (Number.isInteger(port) && port >= 0 && port <= 65535) {
+			result.port = port;
+		} else {
+			deps.logger.warn("Invalid port passed to --port", { value });
+		}
+	},
+	"--host": (result, value) => {
+		result.host = value;
+	},
+	"--token": (result, value) => {
+		result.token = value;
+	},
 };
 
 /**
@@ -315,6 +336,7 @@ export const VALUELESS_FLAGS: ReadonlySet<string> = new Set([
 	"--no-title",
 	"--auto-approve",
 	"--yolo",
+	"--no-auth",
 ]);
 
 /**

@@ -414,6 +414,13 @@ export interface ToolSession {
 	/** Get the active OpenTelemetry config so subagent dispatch can forward
 	 *  the parent's tracer/hooks with the subagent's own identity stamped. */
 	getTelemetry?: () => AgentTelemetryConfig | undefined;
+
+	/** Emit a UI-only notice (info/warning/error) to the session log; does NOT enter agent state. */
+	emitNotice?: (level: "info" | "warning" | "error", message: string, source?: string) => void;
+	/** Shared usage cache for chain-aware model selection. */
+	getUsageCache?: () => import("../usage-cache").UsageCache;
+	/** Shared local-fallback healthcheck probe cache. */
+	getLocalProbeCache?: () => import("../usage-cache").LocalProbeCache;
 	/** Return image attachments visible to tools for resolving labels such as `Image #1`. */
 	getImageAttachments?: () => ImageAttachmentEntry[];
 }

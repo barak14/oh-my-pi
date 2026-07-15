@@ -55,6 +55,7 @@ export * from "./session/session-storage";
 export * from "./session/sql-session-storage";
 export * from "./task/executor";
 export type * from "./task/types";
+export * from "./task/worktree";
 // Tools (detail types and utilities)
 export * from "./tools";
 export * from "./utils/git";

@@ -7,7 +7,12 @@
 
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { FileDiagnosticsResult, WritethroughCallback, WritethroughDeferredHandle } from "../../lsp";
+import {
+	type FileDiagnosticsResult,
+	formatDiagnosticsForAgent,
+	type WritethroughCallback,
+	type WritethroughDeferredHandle,
+} from "../../lsp";
 import type { ToolSession } from "../../tools";
 import { routeWriteThroughBridge } from "../../tools/acp-bridge";
 import { invalidateFsScanAfterWrite } from "../../tools/fs-cache-invalidation";
@@ -1177,7 +1182,7 @@ export async function executeReplace(
 		.get();
 
 	return {
-		content: [{ type: "text", text: resultText }],
+		content: [{ type: "text", text: `${resultText}${formatDiagnosticsForAgent(diagnostics)}` }],
 		details: pruneOversizedEditSnapshots({
 			diff: diffResult.diff,
 			path: absolutePath,

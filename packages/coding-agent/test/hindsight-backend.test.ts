@@ -401,6 +401,7 @@ describe("hindsightBackend first-turn injection", () => {
 			"memory.backend": "hindsight",
 			"hindsight.apiUrl": "http://localhost:8888",
 			"hindsight.mentalModelsEnabled": true,
+			"hindsight.mentalModelAutoSeed": false,
 		});
 		const session = makeFakeSession({ sessionId: "s-order" });
 		await hindsightBackend.start({
@@ -434,6 +435,7 @@ describe("hindsightBackend first-turn injection", () => {
 			"memory.backend": "hindsight",
 			"hindsight.apiUrl": "http://localhost:8888",
 			"hindsight.mentalModelsEnabled": true,
+			"hindsight.mentalModelAutoSeed": false,
 		});
 		const session = makeFakeSession({ sessionId: "s-ttl" });
 		// Initial start may issue its own listMentalModels (read-only by default);
@@ -484,6 +486,7 @@ describe("hindsightBackend first-turn injection", () => {
 			"memory.backend": "hindsight",
 			"hindsight.apiUrl": "http://localhost:8888",
 			"hindsight.mentalModelsEnabled": true,
+			"hindsight.mentalModelAutoSeed": false,
 		});
 		vi.spyOn(HindsightApi.prototype, "listMentalModels").mockResolvedValue({ items: [] } as never);
 		const parent = makeFakeSession({ sessionId: "alias-parent" });
@@ -546,6 +549,7 @@ describe("hindsightBackend.clear", () => {
 			"memory.backend": "hindsight",
 			"hindsight.apiUrl": "http://localhost:8888",
 			"hindsight.mentalModelsEnabled": true,
+			"hindsight.mentalModelAutoSeed": false,
 		});
 		vi.spyOn(HindsightApi.prototype, "listMentalModels").mockResolvedValue({ items: [] } as never);
 		const deleteSpy = vi.spyOn(HindsightApi.prototype, "deleteMentalModel").mockResolvedValue(true);

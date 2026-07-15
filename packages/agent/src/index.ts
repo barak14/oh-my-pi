@@ -6,6 +6,8 @@ export * from "./agent-loop";
 export * from "./append-only-context";
 // Compaction
 export * from "./compaction";
+// Error classification
+export * from "./error-kind";
 // Process-global pause gate
 export * from "./pause";
 // Proxy utilities

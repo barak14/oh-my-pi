@@ -16,7 +16,13 @@ import {
 import { PromptActionAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/modes/prompt-action-autocomplete";
 
 function skill(name: string, description = ""): Skill {
-	return { name, description, filePath: `/skills/${name}/SKILL.md`, baseDir: `/skills/${name}`, source: "test" };
+	return {
+		name,
+		description,
+		filePath: `/skills/${name}/SKILL.md`,
+		baseDir: `/skills/${name}`,
+		source: "test",
+	};
 }
 
 function rule(name: string, description?: string): Rule {

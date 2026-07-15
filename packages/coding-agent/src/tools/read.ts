@@ -32,6 +32,8 @@ import { InternalUrlRouter, resolveLocalUrlToFile, resolveLocalUrlToPath } from 
 import { type ResolvedArtifactFile, resolveArtifactFile } from "../internal-urls/artifact-protocol";
 import { parseInternalUrl } from "../internal-urls/parse";
 import type { InternalUrl } from "../internal-urls/types";
+import { ensureFileOpen, getOrCreateClient } from "../lsp/client";
+import { getServersForFile, loadConfig } from "../lsp/config";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
 import {
@@ -605,6 +607,35 @@ function appendRepeatReadHint(session: ToolSession, path: string, result: AgentT
 	entry.count++;
 	if (entry.count < REPEAT_READ_HINT_THRESHOLD) return;
 	block.text += `\n\n[You have received this identical output ${entry.count} times. Re-reading '${path}' will not change it — use a narrower selector (path:A-B), or proceed with the edit.]`;
+}
+
+/**
+ * Fire-and-forget: ensure the file is open in any LSP server configured
+ * for its extension. Lets a subsequent edit to this file see published
+ * pre-edit diagnostics — feeding the NEW-only filter and giving the LLM
+ * a grounded baseline of what the file looked like before the edit.
+ *
+ * Skips linter clients (createClient) — they compute on-demand via lint()
+ * rather than maintaining an open-file set. Errors are swallowed so LSP
+ * availability never blocks read.
+ */
+function warmLspForFile(absolutePath: string, cwd: string, signal?: AbortSignal): void {
+	void (async () => {
+		try {
+			const config = loadConfig(cwd);
+			const servers = getServersForFile(config, absolutePath);
+			await Promise.allSettled(
+				servers.map(async ([, serverConfig]) => {
+					if (serverConfig.createClient) return;
+					const client = await getOrCreateClient(serverConfig, cwd);
+					await ensureFileOpen(client, absolutePath, signal);
+				}),
+			);
+		} catch {
+			// LSP unavailable / not configured — silent. A read with no LSP
+			// backing still works exactly as before.
+		}
+	})();
 }
 
 /**
@@ -1315,6 +1346,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				signal,
 			});
 		}
+
+		// Pre-warm any LSP server for this file so a subsequent edit can see
+		// published diagnostics as a baseline (NEW-only filter in writethrough).
+		// Fire-and-forget; read never blocks on LSP.
+		warmLspForFile(absolutePath, this.session.cwd, signal);
 
 		const imageMetadata = await readImageMetadata(absolutePath);
 		const mimeType = imageMetadata?.mimeType;

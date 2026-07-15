@@ -24,7 +24,12 @@ import {
 	startClipboardBatch,
 } from "@oh-my-pi/hashline";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { FileDiagnosticsResult, WritethroughCallback, WritethroughDeferredHandle } from "../../lsp";
+import {
+	type FileDiagnosticsResult,
+	formatDiagnosticsForAgent,
+	type WritethroughCallback,
+	type WritethroughDeferredHandle,
+} from "../../lsp";
 import type { ToolSession } from "../../tools";
 import { outputMeta } from "../../tools/output-meta";
 import { ToolError } from "../../tools/tool-errors";
@@ -181,7 +186,7 @@ function renderSection(
 			content: [
 				{
 					type: "text",
-					text: `${result.header}${blockBlock}${moveBlock}${previewBlock}${warningsBlock}`,
+					text: `${result.header}${blockBlock}${moveBlock}${previewBlock}${warningsBlock}${formatDiagnosticsForAgent(diagnostics)}`,
 				},
 			],
 			details: pruneOversizedEditSnapshots({

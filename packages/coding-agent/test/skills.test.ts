@@ -12,7 +12,7 @@ import {
 	parseSkillInvocation,
 	type Skill,
 } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { getAgentDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 
 const fixturesDir = path.resolve(import.meta.dirname, "fixtures/skills");
 const collisionFixturesDir = path.resolve(import.meta.dirname, "fixtures/skills-collision");
@@ -44,6 +44,26 @@ const DISABLE_ALL_BUILTIN_SKILLS = {
 	enableAgentsUser: false,
 	enableAgentsProject: false,
 } as const;
+
+/**
+ * Run `fn` with the agent dir pointed at an empty temp dir, then restore it.
+ * Managed (auto-learn) skills load unconditionally from `<agentDir>/managed-skills`,
+ * bypassing the `DISABLE_ALL_BUILTIN_SKILLS` source toggles above, so a developer's
+ * real managed skills would otherwise leak into "no leakage" / exact-count assertions
+ * (they pass on CI only because its agent dir is empty). Isolating the agent dir makes
+ * these assertions deterministic regardless of the host machine.
+ */
+async function withEmptyManagedSkillsDir<T>(fn: () => Promise<T>): Promise<T> {
+	const originalAgentDir = getAgentDir();
+	const tempAgentDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-skills-empty-agent-"));
+	setAgentDir(tempAgentDir);
+	try {
+		return await fn();
+	} finally {
+		setAgentDir(originalAgentDir);
+		await removeWithRetries(tempAgentDir);
+	}
+}
 
 describe("skills", () => {
 	describe("loadSkillsFromDir", () => {
@@ -166,10 +186,9 @@ describe("skills", () => {
 		let customDirectorySkills: LoadSkillsResult;
 
 		beforeAll(async () => {
-			customDirectorySkills = await loadSkills({
-				...DISABLE_ALL_BUILTIN_SKILLS,
-				customDirectories: [fixturesDir],
-			});
+			customDirectorySkills = await withEmptyManagedSkillsDir(() =>
+				loadSkills({ ...DISABLE_ALL_BUILTIN_SKILLS, customDirectories: [fixturesDir] }),
+			);
 		});
 		it("should load from customDirectories only when built-ins disabled", async () => {
 			const { skills } = customDirectorySkills;
@@ -498,8 +517,10 @@ description: Skill loaded from a tilde-expanded custom directory.
 	});
 
 	it("should return empty when all sources disabled and no custom dirs", async () => {
-		const { skills } = await loadSkills({ ...DISABLE_ALL_BUILTIN_SKILLS });
-		expect(skills).toHaveLength(0);
+		await withEmptyManagedSkillsDir(async () => {
+			const { skills } = await loadSkills({ ...DISABLE_ALL_BUILTIN_SKILLS });
+			expect(skills).toHaveLength(0);
+		});
 	});
 
 	it("should filter skills with includeSkills glob patterns", async () => {

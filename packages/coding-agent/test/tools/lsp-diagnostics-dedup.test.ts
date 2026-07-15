@@ -118,3 +118,55 @@ describe("diagnosticIdentity", () => {
 		expect(diagnosticIdentity(message)).toBe(message);
 	});
 });
+
+function importerResult(importers: Array<{ file: string; messages: string[] }>): FileDiagnosticsResult {
+	return {
+		messages: [],
+		summary: "importer issues",
+		errored: true,
+		importers: importers.map(i => ({ ...i, errored: true })),
+	};
+}
+
+describe("DiagnosticsLedger — importer dedup", () => {
+	it("collapses unchanged importers, keeps new breakage, reports fixed ones once", () => {
+		const ledger = new DiagnosticsLedger();
+		const first = ledger.reduce(
+			"/w/src/a.ts",
+			importerResult([
+				{ file: "src/b.ts", messages: ["src/b.ts:1:1 [error] X (2304)"] },
+				{ file: "src/c.ts", messages: ["src/c.ts:2:1 [error] Y (2304)"] },
+			]),
+		);
+		// first sighting: everything renders, nothing unchanged/fixed
+		expect(first.importers).toHaveLength(2);
+		expect(first.importersUnchanged).toBeUndefined();
+		expect(first.importersFixed).toBeUndefined();
+
+		const second = ledger.reduce(
+			"/w/src/a.ts",
+			importerResult([
+				{ file: "src/b.ts", messages: ["src/b.ts:1:1 [error] X (2304)"] }, // identical
+				{ file: "src/d.ts", messages: ["src/d.ts:3:1 [error] Z (2304)"] }, // new importer
+			]),
+		);
+		expect(second.importers?.map(i => i.file)).toEqual(["src/d.ts"]);
+		expect(second.importersUnchanged).toEqual(["src/b.ts"]);
+		expect(second.importersFixed).toEqual(["src/c.ts"]); // vanished from hits
+
+		const third = ledger.reduce("/w/src/a.ts", importerResult([]));
+		expect(third.importersFixed).toEqual(["src/b.ts", "src/d.ts"]);
+		expect(third.importersUnchanged).toBeUndefined();
+	});
+
+	it("line-shift with same identity still counts as unchanged", () => {
+		const ledger = new DiagnosticsLedger();
+		ledger.reduce("/w/a.ts", importerResult([{ file: "b.ts", messages: ["b.ts:1:1 [error] X (2304)"] }]));
+		const next = ledger.reduce(
+			"/w/a.ts",
+			importerResult([{ file: "b.ts", messages: ["b.ts:9:1 [error] X (2304)"] }]),
+		);
+		expect(next.importersUnchanged).toEqual(["b.ts"]);
+		expect(next.importers ?? []).toHaveLength(0);
+	});
+});

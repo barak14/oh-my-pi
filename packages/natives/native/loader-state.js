@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import * as zlib from "node:zlib";
 import packageJson from "../package.json" with { type: "json" };
 import { embeddedAddon } from "./embedded-addon.js";
@@ -753,7 +754,10 @@ export function initLoaderContext(overrides = {}) {
 	const platform = overrides.platform ?? process.platform;
 	const platformTag = `${platform}-${process.arch}`;
 	const packageVersion = packageJson.version;
-	const nativeDir = overrides.nativeDir ?? path.join(import.meta.dir, "..", "native");
+	// `import.meta.dir` is Bun-only (defined in Bun, including compiled binaries);
+	// Node/Electron hosts fall back to deriving the dir from `import.meta.url`.
+	const moduleDir = import.meta.dir ?? path.dirname(fileURLToPath(import.meta.url));
+	const nativeDir = overrides.nativeDir ?? path.join(moduleDir, "..", "native");
 	const execDir = path.dirname(process.execPath);
 	const nativesDir = getNativesDir();
 	const versionedDir = path.join(nativesDir, packageVersion);

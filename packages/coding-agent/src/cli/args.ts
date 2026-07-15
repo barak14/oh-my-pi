@@ -20,7 +20,7 @@ import { CliUsageError } from "./usage-error";
 
 export { getExtraHelpText };
 
-export type Mode = "text" | "json" | "rpc" | "acp" | "rpc-ui";
+export type Mode = "text" | "json" | "rpc" | "acp" | "rpc-ui" | "serve";
 
 export interface Args {
 	cwd?: string;
@@ -82,6 +82,14 @@ export interface Args {
 	noTitle?: boolean;
 	autoApprove?: boolean;
 	approvalMode?: "always-ask" | "write" | "yolo";
+	/** serve mode: HTTP port (default 1357). */
+	port?: number;
+	/** serve mode: bind host (default 127.0.0.1). */
+	host?: string;
+	/** serve mode: fixed auth token (default: random per launch). */
+	token?: string;
+	/** serve mode: disable token auth entirely. */
+	noAuth?: boolean;
 	messages: string[];
 	fileArgs: string[];
 	/** Extension-registered flags this parse recognized — name to value. */
@@ -278,6 +286,8 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			result.noTitle = true;
 		} else if (arg === "--auto-approve" || arg === "--yolo") {
 			result.autoApprove = true;
+		} else if (arg === "--no-auth") {
+			result.noAuth = true;
 		} else if (arg.startsWith("@")) {
 			let filePath = arg.slice(1);
 			if (filePath.startsWith('"') && filePath.endsWith('"') && filePath.length > 1) {

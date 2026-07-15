@@ -2217,7 +2217,10 @@ function b() {
 						testDir,
 						Settings.isolated({
 							"bash.autoBackground.enabled": true,
-							"bash.autoBackground.thresholdMs": 10,
+							// Generous threshold: "start" must land in the preview before the
+							// backgrounding deadline even on a loaded CI box; completion is
+							// gated on the release file below, so the wait always elapses.
+							"bash.autoBackground.thresholdMs": 500,
 						}),
 						{
 							getSessionId: () => "test-session",
@@ -2227,10 +2230,11 @@ function b() {
 				),
 			);
 
+			const releasePath = path.join(testDir, "auto-bg-release");
 			const result = await autoBackgroundBashTool.execute(
 				"test-call-9-auto-running",
 				{
-					command: "printf 'start\\n'; sleep 0.03; printf 'done\\n'",
+					command: `printf 'start\\n'; until [ -e '${releasePath}' ]; do sleep 0.05; done; printf 'done\\n'`,
 				},
 				undefined,
 				update => {
@@ -2249,6 +2253,7 @@ function b() {
 			const runningJob = asyncJobManager.getJob(jobId);
 			expect(runningJob?.status).toBe("running");
 			const updatesAtBackground = updates.slice();
+			await Bun.write(releasePath, "");
 			await runningJob?.promise;
 			await asyncJobManager.drainDeliveries({ timeoutMs: 1 });
 			expect(deliveries).toHaveLength(1);

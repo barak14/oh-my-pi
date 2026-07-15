@@ -22,7 +22,13 @@ describe("tryRunRpcSkillCommand", () => {
 			{
 				skillsSettings: { enableSkillCommands: true },
 				skills: [
-					{ name: "reviewer", description: "Review code", filePath: skillPath, baseDir: dir, source: "project" },
+					{
+						name: "reviewer",
+						description: "Review code",
+						filePath: skillPath,
+						baseDir: dir,
+						source: "project",
+					},
 				],
 				async promptCustomMessage(nextMessage: typeof message, nextOptions?: typeof options) {
 					message = nextMessage;

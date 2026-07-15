@@ -122,6 +122,73 @@ function runCleanup(reason: Reason): Promise<void> {
 	return cleanupPromise;
 }
 
+/**
+ * Bounded shutdown for signal handlers and fatal-exception handlers.
+ *
+ * Wraps {@link runCleanup} in a hard deadline, then exits the process.
+ * Without this guard a single hung cleanup callback (e.g. a Promise that
+ * never settles because an upstream subsystem leaked) can keep the process
+ * alive after SIGINT/SIGTERM/SIGHUP — symptom: "I killed the terminal but
+ * bun keeps spinning at 80% CPU".
+ *
+ * Two layers of force-exit guard:
+ *   1. Race {@link runCleanup} against {@link DEFAULT_SHUTDOWN_GRACE_MS} (overridable
+ *      via OMP_SHUTDOWN_GRACE_MS or `opts.graceMs`). On timeout, log and
+ *      proceed to exit.
+ *   2. Schedule a SIGKILL on ourselves {@link FORCE_EXIT_DELAY_MS} after the
+ *      exit call, in case exiting itself blocks (unflushed stdio, native
+ *      handles refusing to close). The timer is
+ *      `.unref()`'d so a normal exit completes without the SIGKILL firing.
+ */
+const DEFAULT_SHUTDOWN_GRACE_MS = 5_000;
+const FORCE_EXIT_DELAY_MS = 1_000;
+
+export interface RunShutdownOptions {
+	/** Hard ceiling for cleanup before force-exit. Defaults to OMP_SHUTDOWN_GRACE_MS or 5000. */
+	graceMs?: number;
+	/** Test seam — overrides the native hard exit. */
+	exit?: (code: number) => void;
+	/** Test seam — overrides the SIGKILL fallback timer body. */
+	killSelf?: () => void;
+}
+
+function getShutdownGraceMs(): number {
+	const raw = process.env.OMP_SHUTDOWN_GRACE_MS;
+	if (raw === undefined) return DEFAULT_SHUTDOWN_GRACE_MS;
+	const parsed = Number(raw);
+	if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_SHUTDOWN_GRACE_MS;
+	return parsed;
+}
+
+export async function runShutdown(reason: Reason, code: number, opts: RunShutdownOptions = {}): Promise<void> {
+	const graceMs = opts.graceMs ?? getShutdownGraceMs();
+	// Hard-exit natively: a loaded extension/hook may have `process.exit`
+	// patched to throw (host guard), which would turn shutdown into an
+	// unhandled rejection instead of exiting. See #6488.
+	const exit = opts.exit ?? exitProcess;
+	const killSelf =
+		opts.killSelf ??
+		(() => {
+			try {
+				process.kill(process.pid, "SIGKILL");
+			} catch {
+				/* best-effort; if SIGKILL fails the OS will sort it out */
+			}
+		});
+
+	const cleanupP = runCleanup(reason).then(() => "__done__" as const);
+	const timeoutP = new Promise<"__timeout__">(resolve => {
+		setTimeout(() => resolve("__timeout__"), graceMs).unref();
+	});
+	const result = await Promise.race([cleanupP, timeoutP]);
+	if (result === "__timeout__") {
+		logger.warn("Cleanup exceeded shutdown grace period; forcing exit", { reason, graceMs });
+	}
+
+	setTimeout(killSelf, FORCE_EXIT_DELAY_MS).unref();
+	exit(code);
+}
+
 // Register signal and error event handlers to trigger cleanup before exit.
 // Main thread: full signal handling (SIGINT, SIGTERM, SIGHUP) + exceptions + exit
 // Worker thread: exit only (workers use self.addEventListener for exceptions)
@@ -327,9 +394,8 @@ async function exitAfterFatal(label: string, logMessage: string, err: Error, rea
 
 if (isMainThread) {
 	process
-		.on("SIGINT", async () => {
-			await runCleanup(Reason.SIGINT);
-			exitProcess(130); // 128 + SIGINT (2)
+		.on("SIGINT", () => {
+			void runShutdown(Reason.SIGINT, 130); // 128 + SIGINT (2)
 		})
 		.on("SIGUSR1", () => {
 			if (inspectorOpened) return;
@@ -395,16 +461,14 @@ if (isMainThread) {
 			}
 			await exitAfterFatal("Unhandled Rejection", "Unhandled rejection", err, Reason.UNHANDLED_REJECTION);
 		})
-		.on("exit", async () => {
+		.on("exit", () => {
 			void runCleanup(Reason.EXIT); // fire and forget (exit imminent)
 		})
-		.on("SIGTERM", async () => {
-			await runCleanup(Reason.SIGTERM);
-			exitProcess(143); // 128 + SIGTERM (15)
+		.on("SIGTERM", () => {
+			void runShutdown(Reason.SIGTERM, 143); // 128 + SIGTERM (15)
 		})
-		.on("SIGHUP", async () => {
-			await runCleanup(Reason.SIGHUP);
-			exitProcess(129); // 128 + SIGHUP (1)
+		.on("SIGHUP", () => {
+			void runShutdown(Reason.SIGHUP, 129); // 128 + SIGHUP (1)
 		});
 } else {
 	// Worker thread: only register exit handler for cleanup.
@@ -504,4 +568,15 @@ async function runQuit(code: number, exitMode: "guarded" | "native", options: Qu
  */
 export function quit(code: number = 0, options: QuitOptions = {}): Promise<void> {
 	return runQuit(code, "guarded", options);
+}
+
+/**
+ * Test-only: reset the cleanup stage and clear the registered callback list
+ * so multiple shutdown scenarios can run in one process. Bun:test isolates
+ * test files into separate processes by default, so this is mainly for
+ * within-file `afterEach` resets.
+ */
+export function __resetCleanupStateForTests(): void {
+	cleanupStage = "idle";
+	callbackList.length = 0;
 }

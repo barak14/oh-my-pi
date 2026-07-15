@@ -2187,7 +2187,10 @@ describe("createAgentSession defaultInactive tool activation", () => {
 						message.role === "toolResult" && message.toolCallId === toolCallId,
 				);
 				expect(result?.isError).toBe(true);
-				expect(JSON.stringify(result?.content)).toContain("Tool edit not found");
+				// This fork's `toolNotFoundError` quotes the name and appends the
+				// advertised set, so match the quoted form rather than upstream's
+				// bare `Tool edit not found`.
+				expect(JSON.stringify(result?.content)).toContain('Tool \\"edit\\" not found');
 				expect(fs.readFileSync(target, "utf8")).toBe("alpha\nbeta\n");
 			} finally {
 				await session.dispose();

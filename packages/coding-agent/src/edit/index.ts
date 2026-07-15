@@ -136,6 +136,7 @@ function createEditWritethrough(session: ToolSession): WritethroughCallback {
 	const enableLsp = session.enableLsp ?? true;
 	const enableDiagnostics = enableLsp && session.settings.get("lsp.diagnosticsOnEdit");
 	const enableFormat = enableLsp && session.settings.get("lsp.formatOnWrite");
+	const timeoutMs = enableLsp ? (session.settings.get("lsp.writethroughTimeoutMs") as number | undefined) : undefined;
 	const dedup = enableDiagnostics && session.settings.get("lsp.diagnosticsDeduplicate");
 	return enableLsp
 		? createLspWritethrough(session.cwd, {
@@ -144,6 +145,7 @@ function createEditWritethrough(session: ToolSession): WritethroughCallback {
 				transformDiagnostics: dedup
 					? (path, result) => getDiagnosticsLedger(session).reduce(path, result)
 					: undefined,
+				timeoutMs,
 			})
 		: writethroughNoop;
 }
