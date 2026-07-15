@@ -4,5 +4,10 @@
 		"src",
 		"test",
 		"scripts"
+	],
+	"exclude": [
+		"src/modes/serve/client",
+		"dist",
+		"node_modules"
 	]
 }

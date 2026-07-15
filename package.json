@@ -72,7 +72,7 @@
       "solid-js": "^1.9.14",
       "tailwindcss": "^4.3.2",
       "ts-morph": "^28.0.0",
-      "typescript": "^7.0.2",
+      "typescript": "^6.0.3",
       "vite": "^8.1.4",
       "vite-plugin-solid": "^2.11.12"
     }
@@ -166,6 +166,8 @@
     "gen:clippy": "bun scripts/gen-clippy-bazelrc.ts",
     "gen:stats": "bun --cwd=packages/stats run gen:stats",
     "gen:stats:reset": "bun --cwd=packages/stats run gen:stats:reset",
+    "gen:webui": "bun --cwd=packages/coding-agent run gen:webui",
+    "gen:webui:reset": "bun --cwd=packages/coding-agent run gen:webui:reset",
     "gen:changelog": "bun scripts/rewrite-changelog.ts",
     "gen:nix": "bun scripts/gen-nix-bun.ts",
     "gen:tool-views": "bun --cwd=packages/collab-web run gen:tool-views",

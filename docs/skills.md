@@ -55,6 +55,8 @@ Supported frontmatter fields on the skill type:
 - `description?: string`
 - `globs?: string[]`
 - `alwaysApply?: boolean`
+- `user-invocable?: boolean` — when true, the skill is exposed to the slash-command picker (default: `false`)
+- `argument-hint?: string` — free-form hint surfaced in the slash-command picker when the skill is invocable directly
 - `hide?: boolean`
 - `disableModelInvocation?: boolean` (Agent Skills equivalent of `hide`; normalized from kebab-case `disable-model-invocation`)
 - additional keys are preserved as unknown metadata

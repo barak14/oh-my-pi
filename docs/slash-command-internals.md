@@ -131,7 +131,9 @@ For each command:
    - `frontmatter.description` if present
    - else first non-empty body line (max 60 chars with `...`)
 3. keep parsed body as executable template content
-4. compute a display source string like `via Claude Code Project`
+4. `user-invocable` defaults to `true`; explicit `user-invocable: false` excludes the command from the slash-command picker but leaves it expandable via `expandSlashCommand`
+5. `argument-hint` is surfaced as ACP `input.hint` and in the picker label (e.g. `argument-hint: "<sha> | staged | <path>"`)
+6. compute a display source string like `via Claude Code Project`
 
 Frontmatter parse severity is level-dependent:
 

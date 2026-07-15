@@ -28,6 +28,8 @@ It focuses on current implementation behavior, including fallback paths and cave
 
 `<encoded-cwd>` is the path-encoded canonical cwd (`-<relative>` under home, `-tmp-<relative>` under the temp root, `--<encoded-absolute>--` otherwise; see [session.md](session.md#on-disk-layout)). Buckets from the reverted 17.2.5-17.2.8 hashed scheme are migrated best-effort. `SessionManager.list(cwd, sessionDir?)` reads only the resolved bucket unless an explicit `sessionDir` is provided.
 
+Because the bucket name depends on cwd, a recursive `~/.omp/agent/sessions/**/*.jsonl` scan is the only pattern that catches every session regardless of cwd location.
+
 ### Two listing paths with different payloads
 
 There are two different listing pipelines:

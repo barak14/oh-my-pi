@@ -6,6 +6,8 @@ This repo contains multiple packages, but **`packages/coding-agent/`** is the pr
 
 **Terminology**: When the user says "agent" or asks "why is agent doing X", they mean the **coding-agent package implementation**, not you (the assistant). The coding-agent is a CLI tool — questions about its behavior refer to code in `packages/coding-agent/`, not your current session.
 
+**Note**: This is my private fork of omp with additional LSP support for AOSP and other languages, as well as a server implementation for a complementary desktop app.
+
 ### Package Structure
 
 | Package                 | Description                                                                             |
@@ -268,6 +270,8 @@ Test the contract the system exposes — not the easiest internal detail to asse
 - Prefer focused package-local verification for the changed area.
 
 ## Changelog
+
+### Stop updating the CHANGELOG.md unless directed by the user, it just adds unnecessary merge conflicts when pulling upstream changes to this fork
 
 Location: `packages/*/CHANGELOG.md` (per package).
 

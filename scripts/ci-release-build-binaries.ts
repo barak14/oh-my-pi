@@ -157,10 +157,12 @@ async function buildBinary(target: BinaryTarget): Promise<void> {
 async function generateBundle(): Promise<void> {
 	if (isDryRun) {
 		console.log("DRY RUN bun run gen:stats");
+		console.log("DRY RUN bun run gen:webui");
 		console.log("DRY RUN bun --cwd=packages/collab-web run gen:tool-views");
 		return;
 	}
 	await runCommand(["bun", "run", "gen:stats"], repoRoot);
+	await runCommand(["bun", "run", "gen:webui"], repoRoot);
 	await runCommand(["bun", "--cwd=packages/collab-web", "run", "gen:tool-views"], repoRoot);
 }
 
@@ -168,10 +170,12 @@ async function resetArtifacts(): Promise<void> {
 	if (isDryRun) {
 		console.log("DRY RUN bun run gen:native:reset");
 		console.log("DRY RUN bun run gen:stats:reset");
+		console.log("DRY RUN bun run gen:webui:reset");
 		return;
 	}
 	await runCommand(["bun", "run", "gen:native:reset"], repoRoot);
 	await runCommand(["bun", "run", "gen:stats:reset"], repoRoot);
+	await runCommand(["bun", "run", "gen:webui:reset"], repoRoot);
 }
 
 async function main(): Promise<void> {

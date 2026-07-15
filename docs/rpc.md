@@ -1,9 +1,21 @@
 # RPC Protocol Reference
 
-RPC mode runs the coding agent as a newline-delimited JSON protocol over stdio.
+The RPC protocol is a newline-delimited JSON frame protocol around one agent session.
+Since the `omp serve` refactor it is transport-agnostic: `createRpcSessionHost`
+(`src/modes/rpc/rpc-mode.ts`) owns command handling, extension UI bridging, host
+tool/URI bridges, the subagent registry, and deferred shutdown; transports only move
+frames.
 
-- **stdin**: commands (`RpcCommand`), extension UI responses, and host-tool updates/results
-- **stdout**: a ready frame, command responses (`RpcResponse`), session/agent events, extension UI requests, host-tool requests/cancellations
+- **`omp --mode rpc`** binds the host to stdio: commands (`RpcCommand`), extension UI
+  responses, and host-tool updates/results on **stdin**; a ready frame, command
+  responses (`RpcResponse`), session/agent events, extension UI requests, and host-tool
+  requests/cancellations on **stdout**.
+- **`omp serve`** binds the same host to a per-session WebSocket
+  (`/api/live/:id/ws`) and broadcasts outbound frames to every subscriber — see
+  [serve.md](./serve.md).
+
+This document describes the frame protocol itself, using the stdio transport's terms;
+everything below the startup section applies to both transports.
 
 Primary implementation:
 
@@ -31,7 +43,7 @@ Behavior notes:
 
 ## Transport and Framing
 
-Protocol v1 stdout frames are a single JSON object followed by `\n`. The server caps each physical stdout frame at 1 MiB. Inbound commands are always one unchunked JSONL object; clients SHOULD keep them within the advertised physical-frame limit.
+Protocol v1 frames are a single JSON object — followed by `\n` (one per line) on stdio, one per message on WebSocket. The server caps each physical stdout frame at 1 MiB. Inbound commands are always one unchunked JSONL object; clients SHOULD keep them within the advertised physical-frame limit.
 
 The initial ready frame uses protocol v1 and advertises the opt-in lossless transport:
 
