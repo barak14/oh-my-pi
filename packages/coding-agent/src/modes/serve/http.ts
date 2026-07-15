@@ -1,0 +1,232 @@
+/**
+ * REST API for `omp serve`.
+ *
+ * Everything conversational flows over the per-session WebSocket (RPC
+ * frames); REST covers only what frames can't: project/session listing and
+ * live-session lifecycle.
+ */
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { isEnoent, isRecord, VERSION } from "@oh-my-pi/pi-utils";
+import type { SessionInfo, SessionStatus } from "../../session/session-listing";
+import { SessionManager } from "../../session/session-manager";
+import { FileSessionStorage } from "../../session/session-storage";
+import type { LiveSessionRegistry } from "./live-sessions";
+
+export interface ServeApiContext {
+	registry: LiveSessionRegistry;
+}
+
+/** {@link SessionInfo} minus the bulky `allMessagesText`, dates as epoch ms. */
+export interface WireSessionInfo {
+	path: string;
+	id: string;
+	cwd: string;
+	title?: string;
+	parentSessionPath?: string;
+	created: number;
+	modified: number;
+	messageCount: number;
+	size: number;
+	firstMessage: string;
+	status?: SessionStatus;
+}
+
+export interface WireProjectInfo {
+	cwd: string;
+	sessionCount: number;
+	lastModified: number;
+}
+
+function toWireSessionInfo(info: SessionInfo): WireSessionInfo {
+	return {
+		path: info.path,
+		id: info.id,
+		cwd: info.cwd,
+		title: info.title,
+		parentSessionPath: info.parentSessionPath,
+		created: info.created.getTime(),
+		modified: info.modified.getTime(),
+		messageCount: info.messageCount,
+		size: info.size,
+		firstMessage: info.firstMessage,
+		status: info.status,
+	};
+}
+
+async function validateProjectDir(cwd: unknown): Promise<string | Response> {
+	if (typeof cwd !== "string" || !path.isAbsolute(cwd)) {
+		return Response.json({ error: "cwd must be an absolute path" }, { status: 400 });
+	}
+	try {
+		const stat = await fs.stat(cwd);
+		if (!stat.isDirectory()) {
+			return Response.json({ error: `not a directory: ${cwd}` }, { status: 400 });
+		}
+	} catch {
+		return Response.json({ error: `directory not found: ${cwd}` }, { status: 400 });
+	}
+	return cwd;
+}
+
+async function readJsonBody(req: Request): Promise<Record<string, unknown> | Response> {
+	try {
+		const body: unknown = await req.json();
+		if (!isRecord(body)) {
+			return Response.json({ error: "request body must be a JSON object" }, { status: 400 });
+		}
+		return body;
+	} catch {
+		return Response.json({ error: "invalid JSON body" }, { status: 400 });
+	}
+}
+
+async function listProjects(registry: LiveSessionRegistry): Promise<WireProjectInfo[]> {
+	const sessions = await SessionManager.listAll();
+	const byCwd = new Map<string, WireProjectInfo>();
+	for (const info of sessions) {
+		if (!info.cwd) continue;
+		const modified = info.modified.getTime();
+		const existing = byCwd.get(info.cwd);
+		if (existing) {
+			existing.sessionCount += 1;
+			existing.lastModified = Math.max(existing.lastModified, modified);
+		} else {
+			byCwd.set(info.cwd, { cwd: info.cwd, sessionCount: 1, lastModified: modified });
+		}
+	}
+	// A live session's cwd counts as a project even before its transcript
+	// shows up in the sessions dir scan.
+	for (const live of registry.list()) {
+		if (!byCwd.has(live.cwd)) {
+			byCwd.set(live.cwd, { cwd: live.cwd, sessionCount: 0, lastModified: Date.now() });
+		}
+	}
+	return Array.from(byCwd.values()).sort((a, b) => b.lastModified - a.lastModified);
+}
+
+/** Route one authenticated `/api/*` request. WS upgrades are handled upstream. */
+export async function handleApi(req: Request, url: URL, ctx: ServeApiContext): Promise<Response> {
+	const { pathname } = url;
+
+	if (pathname === "/api/health" && req.method === "GET") {
+		return Response.json({ ok: true, version: VERSION });
+	}
+
+	if (pathname === "/api/projects") {
+		if (req.method === "GET") {
+			return Response.json({ projects: await listProjects(ctx.registry) });
+		}
+		if (req.method === "POST") {
+			const body = await readJsonBody(req);
+			if (body instanceof Response) return body;
+			const cwd = await validateProjectDir(body.cwd);
+			if (cwd instanceof Response) return cwd;
+			// No server-side persistence: a project materializes durably once a
+			// session is created in it.
+			return Response.json({ cwd });
+		}
+		if (req.method === "DELETE") {
+			const cwd = await validateProjectDir(url.searchParams.get("cwd"));
+			if (cwd instanceof Response) return cwd;
+			const target = path.resolve(cwd);
+			// Tear down every live session bound to this project first.
+			for (const live of ctx.registry.list()) {
+				if (path.resolve(live.cwd) === target) await ctx.registry.close(live.id);
+			}
+			// Then permanently remove every persisted transcript (and its
+			// artifacts) for it; once the last one is gone the project drops out
+			// of `/api/projects`, since a project is just its sessions' shared cwd.
+			const storage = new FileSessionStorage();
+			for (const info of await SessionManager.list(cwd)) {
+				try {
+					await storage.deleteSessionWithArtifacts(info.path);
+				} catch (err) {
+					if (!isEnoent(err)) {
+						return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 500 });
+					}
+				}
+			}
+			return Response.json({ ok: true });
+		}
+	}
+
+	if (pathname === "/api/sessions" && req.method === "GET") {
+		const cwd = await validateProjectDir(url.searchParams.get("cwd"));
+		if (cwd instanceof Response) return cwd;
+		const limitParam = url.searchParams.get("limit");
+		if (limitParam !== null) {
+			const limit = Math.min(200, Math.max(1, Number.parseInt(limitParam, 10) || 50));
+			const offsetRaw = Number.parseInt(url.searchParams.get("offset") ?? "0", 10);
+			const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? offsetRaw : 0;
+			const page = await SessionManager.listPage(cwd, offset, limit);
+			return Response.json({ sessions: page.sessions.map(toWireSessionInfo), total: page.total });
+		}
+		const sessions = await SessionManager.list(cwd);
+		return Response.json({ sessions: sessions.map(toWireSessionInfo) });
+	}
+
+	if (pathname === "/api/sessions" && req.method === "DELETE") {
+		const cwd = await validateProjectDir(url.searchParams.get("cwd"));
+		if (cwd instanceof Response) return cwd;
+		const sessionPath = url.searchParams.get("path");
+		if (!sessionPath) {
+			return Response.json({ error: "path query param required" }, { status: 400 });
+		}
+		// Constrain deletion to real transcripts inside this project's session dir.
+		const sessionDir = path.resolve(SessionManager.getDefaultSessionDir(cwd));
+		const resolved = path.resolve(sessionPath);
+		if (!resolved.endsWith(".jsonl") || path.dirname(resolved) !== sessionDir) {
+			return Response.json({ error: "invalid session path" }, { status: 400 });
+		}
+		// Tear down any live session bound to this transcript before removing it.
+		for (const live of ctx.registry.list()) {
+			if (path.resolve(live.sessionPath) === resolved) await ctx.registry.close(live.id);
+		}
+		try {
+			await new FileSessionStorage().deleteSessionWithArtifacts(resolved);
+		} catch (err) {
+			if (!isEnoent(err)) {
+				return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 500 });
+			}
+		}
+		return Response.json({ ok: true });
+	}
+
+	if (pathname === "/api/live") {
+		if (req.method === "GET") {
+			return Response.json({ sessions: ctx.registry.list() });
+		}
+		if (req.method === "POST") {
+			const body = await readJsonBody(req);
+			if (body instanceof Response) return body;
+			const cwd = await validateProjectDir(body.cwd);
+			if (cwd instanceof Response) return cwd;
+			const sessionPath = typeof body.sessionPath === "string" ? body.sessionPath : undefined;
+			if (sessionPath !== undefined) {
+				// switchSession silently starts a fresh session for a missing path;
+				// surface a client error instead of resuming into an empty transcript.
+				const stat = await fs.stat(sessionPath).catch(() => null);
+				if (!stat?.isFile()) {
+					return Response.json({ error: `session file not found: ${sessionPath}` }, { status: 400 });
+				}
+			}
+			try {
+				return Response.json(await ctx.registry.create(cwd, sessionPath));
+			} catch (err) {
+				return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 500 });
+			}
+		}
+	}
+
+	const liveMatch = /^\/api\/live\/([^/]+)$/.exec(pathname);
+	if (liveMatch && req.method === "DELETE") {
+		const closed = await ctx.registry.close(decodeURIComponent(liveMatch[1]));
+		if (!closed) {
+			return Response.json({ error: "unknown live session" }, { status: 404 });
+		}
+		return Response.json({ ok: true });
+	}
+
+	return Response.json({ error: "not found" }, { status: 404 });
+}

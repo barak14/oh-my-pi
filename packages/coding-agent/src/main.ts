@@ -466,6 +466,58 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 	};
 }
 
+export type ServeSessionFactory = (cwd: string) => Promise<{
+	session: AgentSession;
+	setToolUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
+	eventBus: EventBus;
+	lspServers?: LspStartupServerInfo[];
+	mcpManager?: MCPManager;
+}>;
+
+/**
+ * Build the per-conversation factory used by serve mode.
+ *
+ * Mirrors {@link createAcpSessionFactory} with three differences: sessions are
+ * interactive (`hasUI: true`, so the ask tool and approval prompts work over
+ * the web UI's extension-UI frames), on-disk `.mcp.json` discovery stays
+ * enabled (no client owns MCP config in serve mode), and the result carries
+ * `setToolUIContext` so each live session can install its WebSocket-backed
+ * extension UI context.
+ */
+export function createServeSessionFactory(args: AcpSessionFactoryOptions): ServeSessionFactory {
+	return async cwd => {
+		const nextSettings = await args.settings.cloneForCwd(cwd);
+		const nextSessionManager = SessionManager.create(cwd, args.sessionDir);
+		const agentId = `serve:${nextSessionManager.getSessionId()}`;
+		// Re-discover TITLE_SYSTEM.md against THIS session's cwd — serve can open
+		// conversations in any project directory (same rationale as ACP).
+		const titleSystemPromptSource = discoverTitleSystemPromptFile(cwd);
+		const titleSystemPrompt = await resolvePromptInput(titleSystemPromptSource, "title system prompt");
+		const {
+			session: nextSession,
+			setToolUIContext,
+			eventBus,
+			lspServers,
+			mcpManager,
+		} = await args.createSession({
+			...args.baseOptions,
+			cwd,
+			sessionManager: nextSessionManager,
+			settings: nextSettings,
+			authStorage: args.authStorage,
+			modelRegistry: args.modelRegistry,
+			agentId,
+			hasUI: true,
+			titleSystemPrompt,
+		});
+		if (args.parsedArgs.apiKey && !args.baseOptions.model && nextSession.model) {
+			args.authStorage.setRuntimeApiKey(nextSession.model.provider, args.parsedArgs.apiKey);
+		}
+		applyExtensionFlags(nextSession.extensionRunner, args.rawArgs);
+		return { session: nextSession, setToolUIContext, eventBus, lspServers, mcpManager };
+	};
+}
+
 async function runInteractiveMode(
 	session: AgentSession,
 	version: string,
@@ -1373,7 +1425,7 @@ export async function runRootCommand(
 		// Classify the host before opening auth or settings storage so every
 		// session-critical database connection picks the right busy timeout.
 		// See getDbBusyTimeoutMs().
-		const isProtocolMode = mode === "rpc" || mode === "rpc-ui" || mode === "acp";
+		const isProtocolMode = mode === "rpc" || mode === "rpc-ui" || mode === "acp" || mode === "serve";
 		// Protocol modes own stdin; treating it as prompt text would consume JSON-RPC frames before their transports start.
 		const pipedInput = isProtocolMode ? undefined : await logger.time("readPipedInput", readPipedInput);
 		const autoPrint = pipedInput !== undefined && !parsedArgs.print && parsedArgs.mode === undefined;
@@ -1406,7 +1458,7 @@ export async function runRootCommand(
 			// setup-time checks (e.g. #wrapToolForAcpPermission) also see the yolo intent.
 			settingsInstance.override("tools.approvalMode", "yolo");
 		}
-		if (parsedArgs.mode === "rpc" || parsedArgs.mode === "rpc-ui") {
+		if (parsedArgs.mode === "rpc" || parsedArgs.mode === "rpc-ui" || parsedArgs.mode === "serve") {
 			applyRpcDefaultSettingOverrides(settingsInstance);
 		} else if (parsedArgs.mode === "acp") {
 			applyAcpDefaultSettingOverrides(settingsInstance);
@@ -1425,7 +1477,8 @@ export async function runRootCommand(
 			parsedArgs.noTitle ||
 			parsedArgs.mode === "rpc" ||
 			parsedArgs.mode === "rpc-ui" ||
-			parsedArgs.mode === "acp"
+			parsedArgs.mode === "acp" ||
+			parsedArgs.mode === "serve"
 		) {
 			Bun.env.PI_NO_TITLE = "1";
 		}
@@ -1733,6 +1786,26 @@ export async function runRootCommand(
 			const runAcpMode = deps.runAcpMode ?? (await import("./modes/acp/acp-mode")).runAcpMode;
 			stopStartupWatchdog();
 			await runAcpMode(createAcpSession);
+		} else if (mode === "serve") {
+			const createServeSession = createServeSessionFactory({
+				baseOptions: sessionOptions,
+				settings: settingsInstance,
+				sessionDir: parsedArgs.sessionDir,
+				authStorage,
+				modelRegistry,
+				parsedArgs,
+				rawArgs,
+				createSession,
+			});
+			// Branch-only protocol runner: keep serve server code (and its embedded
+			// web client archive) out of normal interactive startup.
+			const { runServeMode } = await import("./modes/serve/serve-mode");
+			stopStartupWatchdog();
+			await runServeMode(createServeSession, {
+				port: parsedArgs.port ?? 1357,
+				host: parsedArgs.host ?? "127.0.0.1",
+				token: parsedArgs.noAuth ? null : (parsedArgs.token ?? crypto.randomUUID()),
+			});
 		} else {
 			// Resolve extension-registered CLI flags before creating the session so a
 			// bad `@file` fails fast WITHOUT leaving a junk session/breadcrumb
