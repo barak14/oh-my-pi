@@ -25,11 +25,13 @@ import {
 } from "../../extensibility/extensions";
 import { buildSkillPromptMessage, parseSkillInvocation } from "../../extensibility/skills";
 import { loadSlashCommands } from "../../extensibility/slash-commands";
+import type { MCPManager } from "../../mcp";
 import { type Theme, theme } from "../../modes/theme/theme";
 import type { AgentSession } from "../../session/agent-session";
 import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
+import type { LspStartupServerInfo } from "../../tools";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type { EventBus } from "../../utils/event-bus";
 import { calculateTokensPerSecond } from "../../utils/token-rate";
@@ -53,6 +55,8 @@ import type {
 	RpcHostUriCancelRequest,
 	RpcHostUriRequest,
 	RpcHostUriResult,
+	RpcLspServerStatus,
+	RpcMcpServerStatus,
 	RpcResponse,
 	RpcSessionState,
 	RpcSubagentSubscriptionLevel,
@@ -89,7 +93,7 @@ export class RpcPendingExtensionRequests extends Map<string, PendingExtensionReq
 	}
 }
 
-type RpcOutput = (
+export type RpcOutput = (
 	obj:
 		| RpcResponse
 		| RpcExtensionUIRequest
@@ -693,51 +697,40 @@ export function requestRpcDialog<T>(
 	return promise;
 }
 /**
- * Run in RPC mode.
- * Listens for JSON commands on stdin, outputs events and responses on stdout.
+ * Transport-agnostic RPC session host.
+ *
+ * Owns everything the RPC protocol needs around one {@link AgentSession}:
+ * command handling, extension UI bridging, host tool/URI bridges, subagent
+ * registry, and deferred shutdown. {@link runRpcMode} binds it to stdio;
+ * serve mode binds it to WebSockets.
  */
-export async function runRpcMode(
-	session: AgentSession,
-	setToolUIContext?: (uiContext: ExtensionUIContext, hasUI: boolean) => void,
-	eventBus?: EventBus,
-	input: ReadableStream<Uint8Array> = claimRpcInput(),
-): Promise<never> {
-	// Signal to RPC clients that the server is ready to accept commands
-	// Suppress terminal notifications: they write \x07 (BEL) or OSC sequences directly to
-	// process.stdout with no newline, which the reader merges with the next JSON line and
-	// breaks JSON.parse. In RPC mode stdout is the JSON protocol channel — nothing else
-	// may write there.
-	process.env.PI_NOTIFICATIONS = "off";
+export interface RpcSessionHostOptions {
+	session: AgentSession;
+	/** Sink for every outbound frame (responses, events, extension UI requests). */
+	output: RpcOutput;
+	setToolUIContext?: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
+	eventBus?: EventBus;
+	/** Active LSP servers for the session; drives the desktop status popover. */
+	lspServers?: LspStartupServerInfo[];
+	/** Connected MCP manager for the session; drives the desktop status popover. */
+	mcpManager?: MCPManager;
+	/**
+	 * Invoked when an extension requests shutdown (after `session_shutdown`
+	 * handlers ran and background tasks drained). The stdio adapter exits the
+	 * process; serve mode disposes the live session.
+	 */
+	performShutdown: () => Promise<void>;
+}
 
-	const frameEncoder = new RpcFrameEncoder();
-	// Ordered stdout writer honoring backpressure: chunked v2 frames are produced
-	// lazily by the encoder and written one physical line at a time, so a near-limit
-	// logical frame never materializes its full base64 transport in memory.
-	let stdoutQueue: Promise<void> = Promise.resolve();
-	const writeFrames = (frames: Iterable<string>) => {
-		stdoutQueue = stdoutQueue
-			.then(async () => {
-				for (const line of frames) {
-					if (!process.stdout.write(line)) await once(process.stdout, "drain");
-				}
-			})
-			// stdout gone (host exited) — nothing left to deliver; keep the queue alive.
-			.catch(() => {});
-	};
-	writeFrames(
-		frameEncoder.encodeFrames({
-			type: "ready",
-			protocolVersion: 1,
-			supportedProtocolVersions: [1, 2],
-			maxFrameBytes: MAX_RPC_FRAME_BYTES,
-			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
-		}),
-	);
-	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
-		writeFrames(frameEncoder.encodeFrames(obj));
-		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true)
-			frameEncoder.setProtocolVersion(2);
-	};
+export interface RpcSessionHost {
+	/** Route one parsed client frame; semantics identical to {@link dispatchRpcInputFrame}. */
+	dispatchFrame(parsed: unknown): Promise<void> | undefined;
+	/** Drain owed frames, unsubscribe session events, and release bridges. Idempotent. */
+	dispose(): Promise<void>;
+}
+
+export async function createRpcSessionHost(options: RpcSessionHostOptions): Promise<RpcSessionHost> {
+	const { session, output, setToolUIContext, eventBus, lspServers, mcpManager, performShutdown } = options;
 	const emitRpcTitles = shouldEmitRpcTitles();
 
 	const success = <T extends RpcCommand["type"]>(
@@ -975,7 +968,7 @@ export async function runRpcMode(
 	});
 
 	// Output all agent events as JSON
-	session.subscribe(event => {
+	const unsubscribeEvents = session.subscribe(event => {
 		output(event);
 	});
 
@@ -992,7 +985,7 @@ export async function runRpcMode(
 	const emitAvailableCommandsUpdate = async () => {
 		output({ type: "available_commands_update", commands: await getAvailableCommands() });
 	};
-	session.subscribeCommandMetadataChanged(() => {
+	const unsubscribeCommandMetadata = session.subscribeCommandMetadataChanged(() => {
 		void emitAvailableCommandsUpdate();
 	});
 	await emitAvailableCommandsUpdate();
@@ -1143,6 +1136,25 @@ export async function runRpcMode(
 					enabled: session.isFastModeEnabled(),
 					active: session.isFastModeActive(),
 				});
+			}
+
+			case "get_mcp_status": {
+				const servers: RpcMcpServerStatus[] = mcpManager
+					? mcpManager.getAllServerNames().map(name => ({
+							name,
+							status: mcpManager.getConnectionStatus(name),
+						}))
+					: [];
+				return success(id, "get_mcp_status", { servers });
+			}
+
+			case "get_lsp_servers": {
+				const servers: RpcLspServerStatus[] = (lspServers ?? []).map(server => ({
+					name: server.name,
+					status: server.status,
+					fileTypes: server.fileTypes,
+				}));
+				return success(id, "get_lsp_servers", { servers });
 			}
 
 			case "get_available_commands": {
@@ -1486,13 +1498,12 @@ export async function runRpcMode(
 	const shutdownCoordinator = new RpcShutdownCoordinator({
 		isShutdownRequested: () => shutdownState.requested,
 		performShutdown: async () => {
-			// Route through the idempotent session.dispose() so the browser
-			// reaper (releaseTabsForOwner) and other bounded teardown run before
-			// the process exits. dispose() also emits `session_shutdown`, so we
-			// must NOT emit it separately here or the event fires twice. Skipping
-			// dispose left OMP-owned Chromium alive after RPC shutdown (#5643).
+			// dispose() runs the browser reaper (releaseTabsForOwner) and other
+			// bounded teardown and emits `session_shutdown` itself (idempotent),
+			// so we must NOT emit it separately (double-fire) or exit without it —
+			// skipping dispose left OMP-owned Chromium alive after shutdown (#5643).
 			await session.dispose();
-			process.exit(0);
+			await performShutdown();
 		},
 	});
 
@@ -1512,30 +1523,105 @@ export async function runRpcMode(
 		afterSerialCommand: () => shutdownCoordinator.checkShutdownRequested(),
 	});
 
-	// Keep the stdin reader moving: side-channel frames dispatch immediately,
-	// ordinary commands serialize through inputDispatcher, and bash remains
-	// background-dispatched so abort_bash can overtake it. Frames are read
-	// line-by-line by readRpcInputFrames so a single malformed line is reported
-	// as an error frame and the loop keeps running instead of throwing out of
-	// the reader and killing the whole process (issue #5194).
+	let disposed = false;
+	return {
+		dispatchFrame(parsed: unknown): Promise<void> | undefined {
+			// Serialize through the shared dispatcher: control frames dispatch
+			// immediately, ordinary commands queue, bash stays background-dispatched
+			// so abort_bash can overtake. Fire-and-forget — the reader never blocks.
+			inputDispatcher.dispatch(parsed);
+			return undefined;
+		},
+		async dispose(): Promise<void> {
+			if (disposed) return;
+			disposed = true;
+			// Fail pending side-channel requests first so active/queued commands can
+			// settle, then drain accepted work (transport EOF ends the frame stream,
+			// not in-flight background tasks).
+			pendingExtensionRequests.rejectAll("RPC client disconnected before extension UI response completed");
+			hostToolBridge.close("RPC client disconnected before host tool execution completed");
+			hostUriBridge.clear("RPC client disconnected before host URI request completed");
+			await inputDispatcher.drain();
+			await shutdownCoordinator.drain();
+			unsubscribeEvents();
+			unsubscribeCommandMetadata();
+			subagentRegistry?.dispose();
+		},
+	};
+}
+
+/**
+ * Run in RPC mode.
+ * Listens for JSON commands on stdin, outputs events and responses on stdout.
+ */
+export async function runRpcMode(
+	session: AgentSession,
+	setToolUIContext?: (uiContext: ExtensionUIContext, hasUI: boolean) => void,
+	eventBus?: EventBus,
+	input: ReadableStream<Uint8Array> = claimRpcInput(),
+): Promise<never> {
+	// Suppress terminal notifications: they write \x07 (BEL) or OSC sequences directly to
+	// process.stdout with no newline, which the reader merges with the next JSON line and
+	// breaks JSON.parse. In RPC mode stdout is the JSON protocol channel — nothing else
+	// may write there.
+	process.env.PI_NOTIFICATIONS = "off";
+
+	const frameEncoder = new RpcFrameEncoder();
+	// Ordered stdout writer honoring backpressure: chunked v2 frames are produced
+	// lazily by the encoder and written one physical line at a time, so a near-limit
+	// logical frame never materializes its full base64 transport in memory.
+	let stdoutQueue: Promise<void> = Promise.resolve();
+	const writeFrames = (frames: Iterable<string>) => {
+		stdoutQueue = stdoutQueue
+			.then(async () => {
+				for (const line of frames) {
+					if (!process.stdout.write(line)) await once(process.stdout, "drain");
+				}
+			})
+			// stdout gone (host exited) — nothing left to deliver; keep the queue alive.
+			.catch(() => {});
+	};
+	// Signal to RPC clients that the server is ready to accept commands
+	writeFrames(
+		frameEncoder.encodeFrames({
+			type: "ready",
+			protocolVersion: 1,
+			supportedProtocolVersions: [1, 2],
+			maxFrameBytes: MAX_RPC_FRAME_BYTES,
+			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
+		}),
+	);
+	const output: RpcOutput = obj => {
+		writeFrames(frameEncoder.encodeFrames(obj));
+		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true)
+			frameEncoder.setProtocolVersion(2);
+	};
+
+	const host = await createRpcSessionHost({
+		session,
+		output,
+		setToolUIContext,
+		eventBus,
+		performShutdown: async () => {
+			process.exit(0);
+		},
+	});
+
+	// Frame dispatch lives in the shared RpcInputDispatcher (host.dispatchFrame);
+	// the stdin reader stays non-blocking. Frames are read line-by-line by
+	// readRpcInputFrames so a single malformed line is reported as an error frame
+	// and the loop keeps running instead of throwing out of the reader and killing
+	// the whole process (issue #5194).
 	await readRpcInputFrames(
 		input ?? Bun.stdin.stream(),
-		parsed => inputDispatcher.dispatch(parsed),
-		message => output(error(undefined, "parse", message)),
+		parsed => host.dispatchFrame(parsed),
+		message => output({ type: "response", command: "parse", success: false, error: message }),
 	);
 
-	// stdin closed — RPC client is gone. Fail pending side-channel requests
-	// first so active/queued commands can settle, then drain accepted work.
-	pendingExtensionRequests.rejectAll("RPC client disconnected before extension UI response completed");
-	hostToolBridge.close("RPC client disconnected before host tool execution completed");
-	hostUriBridge.clear("RPC client disconnected before host URI request completed");
-	await inputDispatcher.drain();
-	await shutdownCoordinator.drain();
-	subagentRegistry?.dispose();
-	// Dispose the main session before exiting so the browser reaper and other
-	// bounded teardown run on the stdin-EOF path too (#5643). Idempotent: a
-	// prior pi.shutdown() through the coordinator makes this await settle
-	// immediately.
+	// stdin closed — RPC client is gone. Drain owed frames and release bridges via
+	// the host, then dispose the main session so the browser reaper and other
+	// bounded teardown run on the stdin-EOF path too (#5643). Both are idempotent.
+	await host.dispose();
 	await session.dispose();
 	process.exit(0);
 }

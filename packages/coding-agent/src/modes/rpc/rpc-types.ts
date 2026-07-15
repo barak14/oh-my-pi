@@ -40,6 +40,8 @@ export type RpcCommand =
 	// State
 	| { id?: string; type: "get_state" }
 	| { id?: string; type: "set_fast_mode"; enabled: boolean }
+	| { id?: string; type: "get_mcp_status" }
+	| { id?: string; type: "get_lsp_servers" }
 	| { id?: string; type: "get_available_commands" }
 	| { id?: string; type: "set_todos"; phases: TodoPhase[] }
 	| { id?: string; type: "set_host_tools"; tools: RpcHostToolDefinition[] }
@@ -119,6 +121,19 @@ export interface RpcSessionState {
 	dumpTools?: Array<{ name: string; description: string; parameters: unknown; examples?: readonly ToolExample[] }>;
 	/** Current context window usage. */
 	contextUsage?: ContextUsage;
+}
+
+/** One MCP server's live connection state, for the desktop status popover. */
+export interface RpcMcpServerStatus {
+	name: string;
+	status: "connected" | "connecting" | "disconnected";
+}
+
+/** One LSP server active for the session, for the desktop status popover. */
+export interface RpcLspServerStatus {
+	name: string;
+	status: "connecting" | "ready" | "error" | "available";
+	fileTypes: string[];
 }
 
 export interface RpcAvailableSlashCommand {
@@ -250,6 +265,20 @@ export type RpcResponse =
 			command: "get_subagent_messages";
 			success: true;
 			data: RpcSubagentMessagesResult;
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_mcp_status";
+			success: true;
+			data: { servers: RpcMcpServerStatus[] };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_lsp_servers";
+			success: true;
+			data: { servers: RpcLspServerStatus[] };
 	  }
 
 	// Model
