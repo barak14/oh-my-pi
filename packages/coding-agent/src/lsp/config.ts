@@ -21,6 +21,14 @@ export interface LspConfig {
 // =============================================================================
 
 const PID_TOKEN = "$PID";
+const HOME_TOKEN = "$HOME";
+
+function expandRuntimeTokens(arg: string): string {
+	let out = arg;
+	if (out.includes(HOME_TOKEN)) out = out.replaceAll(HOME_TOKEN, os.homedir());
+	if (out === PID_TOKEN) out = String(process.pid);
+	return out;
+}
 
 interface RawServerConfig extends Partial<ServerConfig> {
 	extensionToLanguage?: unknown;
@@ -158,9 +166,15 @@ function applyRuntimeDefaults(servers: Record<string, ServerConfig>): Record<str
 		updated.swiftlint = { ...updated.swiftlint, createClient: SwiftLintClient.create };
 	}
 
-	if (updated.omnisharp?.args) {
-		const args = updated.omnisharp.args.map(arg => (arg === PID_TOKEN ? String(process.pid) : arg));
-		updated.omnisharp = { ...updated.omnisharp, args };
+	for (const [name, config] of Object.entries(updated)) {
+		if (!config.args) continue;
+		let mutated = false;
+		const args = config.args.map(arg => {
+			const next = expandRuntimeTokens(arg);
+			if (next !== arg) mutated = true;
+			return next;
+		});
+		if (mutated) updated[name] = { ...config, args };
 	}
 
 	return updated;
@@ -522,8 +536,12 @@ export function getServersForFile(config: LspConfig, filePath: string): Array<[s
 		}
 	}
 
-	// Sort: primary servers (non-linters) first, then linters
+	// Sort: explicit priority first (desc), then primary servers (non-linters)
+	// before linters, then config insertion order (stable sort).
 	return matches.sort((a, b) => {
+		const aPriority = a[1].priority ?? 0;
+		const bPriority = b[1].priority ?? 0;
+		if (aPriority !== bPriority) return bPriority - aPriority;
 		const aIsLinter = a[1].isLinter ? 1 : 0;
 		const bIsLinter = b[1].isLinter ? 1 : 0;
 		return aIsLinter - bIsLinter;

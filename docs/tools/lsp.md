@@ -25,7 +25,7 @@
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `action` | string enum | Yes | One of `diagnostics`, `definition`, `references`, `hover`, `symbols`, `rename`, `rename_file`, `code_actions`, `type_definition`, `implementation`, `status`, `reload`, `capabilities`, `request`. |
+| `action` | string enum | Yes | One of `diagnostics`, `definition`, `references`, `hover`, `inspect`, `call_hierarchy`, `type_hierarchy`, `symbols`, `rename`, `rename_file`, `code_actions`, `type_definition`, `implementation`, `status`, `reload`, `capabilities`, `request` (plus the protocol/graph/markdown/build action families documented in the model-facing prompt). |
 | `file` | string | No | File path; for `diagnostics` also a glob; for workspace forms use `"*"`; for `rename_file` this is the source path. |
 | `line` | number | No | 1-indexed line number for position-based actions. Defaults to `1` on the single-file action path. |
 | `symbol` | string | No | Substring used to resolve the column on `line`. Supports `name#N` occurrence selectors; `N` is 1-indexed and defaults to `1`. Required when `line` is given for `definition`/`references`/`rename` against project-aware servers. |
@@ -33,6 +33,11 @@
 | `new_name` | string | No | Required for `rename` and `rename_file`. |
 | `apply` | boolean | No | For `rename`/`rename_file`, apply unless explicitly `false`. For `code_actions`, list unless explicitly `true`. |
 | `timeout` | number | No | Seconds, default `20`; `clampTimeout("lsp", ...)` applies the positive `tools.maxTimeout` cap first, then the tool's `5..300` range (so the 5-second floor still wins over a lower global cap). |
+| `severity` | string | No | `diagnostics` only: minimum severity to keep — `error`, `warning`, `info`, or `hint`. |
+| `code` | string | No | `diagnostics` only: comma-separated diagnostic codes, each exact or `prefix*` (e.g. `CS0618,IDE005*`). |
+| `deprecated` | boolean | No | `diagnostics` only: keep only diagnostics tagged DiagnosticTag.Deprecated. |
+| `direction` | string | No | `call_hierarchy`: `in` (default) or `out`. `type_hierarchy`: `super`, `sub`, or `both` (default). |
+| `depth` | number | No | `call_hierarchy`/`type_hierarchy` BFS hop budget, default 2, capped at 5. |
 | `payload` | string | No | JSON string for `action=request`; overrides auto-built params. |
 
 ## Outputs
@@ -49,8 +54,8 @@
 3. `getConfig()` loads and caches `LspConfig` per cwd, applies idle-timeout config via `setIdleTimeout()`, and reuses the cached config on later calls. Workspace `reload` is the explicit exception: it clears and rebuilds that cwd's config cache before reloading the newly selected servers.
 4. Config loading in `packages/coding-agent/src/lsp/config.ts` merges `defaults.json` with JSON/YAML overrides from project, project config dirs, user config dirs, plugin roots/marketplace metadata, and home; if there are no overrides it auto-detects servers from root markers plus executable discovery. See [LSP configuration](../lsp-config.md) for filenames, precedence, and server fields.
 5. Server routing uses `getServersForFile()` / `getServerForFile()` from `config.ts`: extension or basename match, then sort primary servers before linters. `index.ts` further filters custom linter clients out of navigation/refactor paths with `getLspServersForFile()` / `getLspServerForFile()`.
-6. `getOrCreateClient()` caches one client per `command:cwd`. With `lsp.shared` (default `true` in SDK sessions), it first asks the broker-managed project mux for a shared transport; failure falls back to a private `ptree.spawn()`. An external `lspmux` wrapper takes precedence over broker sharing. The client then starts its message reader, sends `initialize`, stores capabilities, and sends `initialized`.
-7. The message reader in `client.ts` parses LSP frames, resolves pending requests, caches `publishDiagnostics`, tracks `$/progress` tokens for project-load completion, answers `workspace/configuration`, and applies `workspace/applyEdit` requests through `applyWorkspaceEdit()`.
+6. `getOrCreateClient()` caches one client per `command:cwd`. With `lsp.shared` (default `true` in SDK sessions), it first asks the broker-managed project mux for a shared transport; failure falls back to a private `ptree.spawn()`. An external `lspmux` wrapper takes precedence over broker sharing. The client then starts its message reader, sends `initialize`, stores capabilities, sends `initialized`, then sends any configured `postInitNotifications` (with `${SOLUTION_URI}`/`${PROJECT_URIS}` workspace tokens interpolated — e.g. Roslyn LS `solution/open`). Servers with a `readyNotification` configured defer project-load readiness to that notification (30s cap) instead of `$/progress` quiescence.
+7. The message reader in `client.ts` parses LSP frames, resolves pending requests, caches `publishDiagnostics`, tracks `$/progress` tokens for project-load completion, answers `workspace/configuration`, and applies `workspace/applyEdit` requests through `applyWorkspaceEdit()`. Pull-model servers (advertising `diagnosticProvider`, e.g. Roslyn LS) are additionally queried via `textDocument/diagnostic` — eagerly when the server never pushes, or as a one-shot fallback when a push+pull server stays silent — feeding the same per-URI store with `resultId` caching, so downstream consumers are engine-agnostic.
 8. File-scoped actions call `ensureFileOpen()` before requests. Column resolution uses `resolveSymbolColumn()` from `utils.ts`: read the target file, pick first non-whitespace when `symbol` is omitted, otherwise find the exact or case-insensitive match on the target line and honor `#N` occurrence selectors.
 9. Actions dispatch in `LspTool.execute()` through dedicated branches: workspace-only branches (`status`, some `diagnostics`, workspace `symbols`, workspace `reload`, `capabilities`, `request`) run before the single-file switch; all other single-file actions share one client lookup and `switch(action)`.
 10. Requests go through `sendRequest()` in `client.ts`, which allocates an incrementing JSON-RPC id, installs abort and timeout handling, sends `$/cancelRequest` on abort, and rejects on timeout or process exit.
@@ -72,16 +77,18 @@
 - Optional: `timeout`.
 
 **Execution**
-- `file: "*"`: `runWorkspaceDiagnostics()` selects the first matching project type in Rust → TypeScript → Go workspace/module → Python order. It runs Rust `cargo check --message-format=short`, TypeScript `npx tsc --noEmit`, Python `pyright`, or Go `go build`: `go.mod` uses `./...`, while `go.work` first reads `go work edit -json` and builds every `Use[].DiskPath/...` pattern (falling back to `./...`). Unknown projects return a supported-marker message without spawning a checker.
+- `file: "*"`: live clients advertising workspace pull support (`diagnosticProvider.workspaceDiagnostics`) are queried via `workspace/diagnostic` first, rendered per file (capped at 50 file sections). When no live client supports it, `runWorkspaceDiagnostics()` selects the first matching project type in Rust → TypeScript → Go workspace/module → Python order. It runs Rust `cargo check --message-format=short`, TypeScript `npx tsc --noEmit`, Python `pyright`, or Go `go build`: `go.mod` uses `./...`, while `go.work` first reads `go work edit -json` and builds every `Use[].DiskPath/...` pattern (falling back to `./...`). Unknown projects return a supported-marker message without spawning a checker.
 - Concrete file or glob: `resolveDiagnosticTargets()` treats non-globs as one target, otherwise expands a `Bun.Glob` up to `MAX_GLOB_DIAGNOSTIC_TARGETS`.
 - Per file, every matching server runs: custom clients call `lint(file)`; real LSP servers optionally wait for project load, capture `diagnosticsVersion`, `refreshFile()`, then `waitForDiagnostics()` for fresh `publishDiagnostics` (settles on the latest publish; exact-version match accepted immediately).
-- Results are deduplicated by range+message and severity-sorted.
+- Results are deduplicated by range+message, filtered by the optional `severity`/`code`/`deprecated` params (uniform across file, glob, and workspace scopes), and severity-sorted.
+- When any live client for the cwd has active `$/progress` work, the action first waits for indexing to settle, bounded by `DIAGNOSTICS_INDEXING_PATIENCE_MS` (60s) — correctness over latency. If the bound expires, results still return, stamped with a `still indexing` trailer.
 
 **Output text**
 - Single target with no issues: `OK`.
 - Single target with issues: `<summary>:\n<grouped diagnostics>`.
 - Batch/glob target: one section per file, plus an initial truncation warning when the glob exceeds the file cap.
 - Workspace mode: `Workspace diagnostics (<detected description>):\n<command output>`.
+- This action always renders full detail. It is the checkpoint surface: post-edit writethrough feedback instead demotes unresolved-symbol/arity diagnostics (`formatDiagnosticsForAgent` + `diagnostic-tiers.ts`) into one compact `N unresolved/arity diagnostics — expected if mid-feature, must be zero when done:` block, caps importer regressions at 5 messages per importer, collapses importers whose diagnostic identity set is unchanged since the previous edit into `N importer(s) still failing (unchanged): ...`, and reports newly clean importers once as `importers no longer failing: ...`. Servers still indexing add a `<name>: still indexing — diagnostics may be incomplete; they refresh automatically. Do not reload.` trailer.
 
 ### `definition`
 **Inputs**
@@ -102,6 +109,15 @@ Uses the same location normalization and output shape as `definition`, but sends
 
 ### `implementation`
 Uses the same location normalization and output shape as `definition`, but sends `textDocument/implementation` and reports `implementation(s)`. Unlike `definition`, the implementation does not require an explicit `symbol` when `line` is supplied; without one it resolves the first non-whitespace column.
+
+### `inspect`
+Composite one-call symbol context: hover signature + docs, definition with ±3 context lines, implementations (cap 10), same-name overload signatures (cap 5), a 1-hop supertypes/subtypes line when the server advertises `typeHierarchyProvider`, and JNI bridge info for Java `native` / Kotlin `external fun` targets. Target by `symbol` name or `file`+`line`(+`symbol`). Every sub-query is best-effort under a shared 8s budget — unsupported servers simply omit their line.
+
+### `call_hierarchy`
+Caller (`direction: "in"`, default) or callee (`direction: "out"`) walk, `depth` 1–5 (default 2), capped at 30 children per hop and 200 nodes. Uses the semantic `prepareCallHierarchy`/`incomingCalls`/`outgoingCalls` engine when the file's server advertises `callHierarchyProvider`; otherwise falls back to a references BFS for `direction: "in"` (output carries `engine: references (calls approximated by mentions)`). `direction: "out"` without semantic support returns an explicit error naming the server. Replaces the former undocumented `blast_radius` action.
+
+### `type_hierarchy`
+Supertype/subtype tree via `prepareTypeHierarchy`/`supertypes`/`subtypes`, `direction: "super" | "sub" | "both"` (default both), `depth` 1–5 (default 2), rendered as an indented tree with `file:line`. Semantic-only: a server without `typeHierarchyProvider` returns an error naming which active servers do support it — there is deliberately no references fallback.
 
 ### `references`
 **Inputs**
@@ -212,6 +228,7 @@ Uses the same location normalization and output shape as `definition`, but sends
 - Workspace mode first invalidates the per-cwd configuration cache, reloads configuration from disk, and then reloads every newly configured non-custom LSP server.
 - Single-file mode keeps the cached configuration and reloads the primary server for that file.
 - Both modes clear matching recent initialization failures before starting a server. For rust-analyzer servers, `reloadServer()` first tries the `rust-analyzer/reloadWorkspace` request (only rust-analyzer implements it; sending it to other servers such as Roslyn can crash them, so it is gated on the server binary/name). Every server then falls back to a `workspace/didChangeConfiguration` notification with `{ settings: {} }`, and finally tears down the client so the next request cold-starts it. For a shared-mux client, teardown first sends the mux restart notification so the shared server—not only this session's link—is replaced.
+- Reload is a last resort for a crashed or misconfigured server — never a freshness mechanism. Diagnostics refresh automatically after every edit (new-only filtered, with late results delivered as system notices), and a `still indexing` trailer means wait or re-run `diagnostics`; reload discards the server's index and makes everything slower.
 
 **Output text**
 - One line per server: `Reloaded <server>`, `Restarted <server>`, or `Failed to reload <server>: ...`.

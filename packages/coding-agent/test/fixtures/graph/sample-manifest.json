@@ -1,0 +1,9 @@
+{
+	"version": "0.0.1",
+	"generated_at": "2026-05-09T00:00:00Z",
+	"files": {
+		"src/foo.ts": { "hash": "deadbeef", "extracted_at": "2026-05-09T00:00:00Z" },
+		"src/bar.ts": { "hash": "cafef00d", "extracted_at": "2026-05-09T00:00:00Z" },
+		"src/baz.ts": { "hash": "abadcafe", "extracted_at": "2026-05-09T00:00:00Z" }
+	}
+}

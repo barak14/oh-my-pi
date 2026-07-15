@@ -73,20 +73,23 @@ Do not mix wrapped and flat server entries: when `servers` is present, sibling k
 
 ## ServerConfig fields
 
-| Field                   | Type       | Required for a new server | Description                                                                                              |
-| ----------------------- | ---------- | ------------------------: | -------------------------------------------------------------------------------------------------------- |
-| `command`               | `string`   |                       yes | Binary name (resolved through local bins / PATH) or absolute path                                        |
-| `args`                  | `string[]` |                        no | Arguments passed to the binary                                                                           |
-| `fileTypes`             | `string[]` |                       yes | File extensions this server handles, for example `[".ts", ".tsx"]`                                       |
-| `languageId`            | `string`   |                        no | LSP language id sent in `textDocument/didOpen`; inferred from the file path when omitted                 |
-| `rootMarkers`           | `string[]` |                       yes | Files/directories indicating a project root; one-level wildcard patterns such as `*.cabal` are supported |
-| `initOptions`           | `object`   |                        no | Sent as `initializationOptions` during the LSP handshake                                                 |
-| `settings`              | `object`   |                        no | Pushed via `workspace/didChangeConfiguration`                                                            |
-| `disabled`              | `boolean`  |                        no | Set `true` to disable this server                                                                        |
-| `warmupTimeoutMs`       | `number`   |                        no | Startup timeout for this server in milliseconds                                                          |
-| `isLinter`              | `boolean`  |                        no | Marks a linter/formatter-only server; excludes it from type-intelligence operations                      |
-| `capabilities`          | `object`   |                        no | Opt-in server-specific features; see [Capabilities](#capabilities)                                       |
-| `workspaceReadyTimings` | `object`   |                        no | Advanced rust-analyzer workspace-readiness timing overrides; see below                                   |
+| Field                   | Type                 | Required for a new server | Description                                                                                              |
+| ----------------------- | -------------------- | ------------------------: | -------------------------------------------------------------------------------------------------------- |
+| `command`               | `string`             |                       yes | Binary name (resolved through local bins / PATH) or absolute path                                        |
+| `args`                  | `string[]`           |                        no | Arguments passed to the binary                                                                           |
+| `fileTypes`             | `string[]`           |                       yes | File extensions this server handles, for example `[".ts", ".tsx"]`                                       |
+| `languageId`            | `string`             |                        no | LSP language id sent in `textDocument/didOpen`; inferred from the file path when omitted                 |
+| `rootMarkers`           | `string[]`           |                       yes | Files/directories indicating a project root; one-level wildcard patterns such as `*.cabal` are supported |
+| `initOptions`           | `object`             |                        no | Sent as `initializationOptions` during the LSP handshake                                                 |
+| `settings`              | `object`             |                        no | Pushed via `workspace/didChangeConfiguration`                                                            |
+| `disabled`              | `boolean`            |                        no | Set `true` to disable this server                                                                        |
+| `warmupTimeoutMs`       | `number`             |                        no | Startup timeout for this server in milliseconds                                                          |
+| `isLinter`              | `boolean`            |                        no | Marks a linter/formatter-only server; excludes it from type-intelligence operations                      |
+| `capabilities`          | `object`             |                        no | Opt-in server-specific features; see [Capabilities](#capabilities)                                       |
+| `priority`              | `number`             |                        no | Selection priority when several servers match a file (default `0`, higher wins; ties keep linters last, then config order) |
+| `postInitNotifications` | `{method, params}[]` |                        no | Notifications sent right after `initialized`. String param values support `${SOLUTION_URI}` (first `*.sln`/`*.slnx` at the workspace root) and `${PROJECT_URIS}` (workspace `*.csproj` URIs, resolved only when no solution exists); a notification whose token cannot resolve is skipped |
+| `readyNotification`     | `string`             |                        no | Server notification that signals project readiness (e.g. `workspace/projectInitializationComplete`); readiness then waits for it (30s cap) instead of `$/progress` quiescence |
+| `workspaceReadyTimings` | `object`             |                        no | Advanced rust-analyzer workspace-readiness timing overrides; see below                                   |
 
 The required fields may be omitted from an override of a built-in server because they are inherited before validation. A genuinely new server needs all three. `resolvedCommand` and `createClient` are runtime-owned fields and must not be configured.
 
@@ -250,7 +253,8 @@ The following servers ship in `defaults.json` and are eligible for auto-detectio
 | `lua-language-server`         | Lua                           | `lua-language-server`             |
 | `intelephense`                | PHP                           | `intelephense`                    |
 | `phpactor`                    | PHP                           | `phpactor`                        |
-| `omnisharp`                   | C#                            | `omnisharp`                       |
+| `omnisharp`                   | C# (fallback)                 | `omnisharp`                       |
+| `roslyn`                      | C#, Razor                     | `roslyn-language-server`          |
 | `yamlls`                      | YAML                          | `yaml-language-server`            |
 | `terraformls`                 | Terraform                     | `terraform-ls`                    |
 | `dockerls`                    | Dockerfile                    | `docker-langserver`               |
@@ -268,3 +272,35 @@ The following servers ship in `defaults.json` and are eligible for auto-detectio
 | `sourcekit-lsp`               | Swift                         | `sourcekit-lsp`                   |
 | `swiftlint`                   | Swift (linter)                | `swiftlint`                       |
 | `tlaplus`                     | TLA+                          | `tlapm_lsp`                       |
+
+
+### C# — Roslyn language server
+
+The preferred C# server is `roslyn` (Microsoft's `Microsoft.CodeAnalysis.LanguageServer`, the engine behind the VS Code C# extension), configured at `priority: 10` so it wins over `omnisharp` whenever its binary is installed:
+
+```sh
+dotnet tool install --global roslyn-language-server
+```
+
+When `roslyn-language-server` is not on PATH, the entry is dropped at config-load time and `omnisharp` serves `.cs` files as before — no config change needed in either direction.
+
+Operational notes:
+
+- Roslyn LS is pull-diagnostics-only and needs an explicit `solution/open` (or `project/open`) after startup; the built-in entry handles both via `postInitNotifications` + `readyNotification` and the pull-diagnostics engine. Compiler and analyzer diagnostics run at solution scope through the bundled `background_analysis` settings, so `.editorconfig`-driven analyzer output (`IDE0051`, `CS0618`, naming rules, …) flows into `lsp diagnostics`.
+- Solutions are discovered as the first `*.sln`/`*.slnx` at the workspace root; without one, every workspace `*.csproj` is opened instead. For loose `.cs` files with neither, add `"args": ["--stdio", "--logLevel=Information", "--autoLoadProjects"]` in an override.
+- Results inside generated documents surface as `roslyn-source-generated://` URIs labeled `[source-generated]`; their content is not fetchable yet.
+- Alternative invocation without the dotnet tool (a manually downloaded `Microsoft.CodeAnalysis.LanguageServer` build):
+
+```json
+{
+  "roslyn": {
+    "command": "dotnet",
+    "args": [
+      "/home/me/.csharp-lsp/Microsoft.CodeAnalysis.LanguageServer.dll",
+      "--logLevel=Information",
+      "--extensionLogDirectory=/home/me/.csharp-lsp/logs",
+      "--stdio"
+    ]
+  }
+}
+```

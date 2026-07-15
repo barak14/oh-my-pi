@@ -1,0 +1,48 @@
+{
+	"directed": true,
+	"multigraph": false,
+	"graph": {},
+	"nodes": [
+		{ "id": "file_foo", "label": "foo.ts", "source_file": "src/foo.ts", "source_location": "L1", "file_type": "code", "community": 1, "norm_label": "foo.ts" },
+		{ "id": "fooclass", "label": "FooClass", "source_file": "src/foo.ts", "source_location": "L5", "file_type": "code", "community": 1, "norm_label": "fooclass" },
+		{ "id": "foo_method_a", "label": "methodA", "source_file": "src/foo.ts", "source_location": "L10", "file_type": "code", "community": 1, "norm_label": "methoda" },
+		{ "id": "foo_helper_at_10", "label": "helper", "source_file": "src/foo.ts", "source_location": "L10", "file_type": "code", "community": 1, "norm_label": "helper" },
+		{ "id": "foo_method_b", "label": "methodB", "source_file": "src/foo.ts", "source_location": "L20", "file_type": "code", "community": 1, "norm_label": "methodb" },
+		{ "id": "file_bar", "label": "bar.ts", "source_file": "src/bar.ts", "source_location": "L1", "file_type": "code", "community": 2, "norm_label": "bar.ts" },
+		{ "id": "barclass", "label": "BarClass", "source_file": "src/bar.ts", "source_location": "L5", "file_type": "code", "community": 2, "norm_label": "barclass" },
+		{ "id": "bar_method_c", "label": "methodC", "source_file": "src/bar.ts", "source_location": "L10", "file_type": "code", "community": 2, "norm_label": "methodc" },
+		{ "id": "file_baz", "label": "baz.ts", "source_file": "src/baz.ts", "source_location": "L1", "file_type": "code", "community": 3, "norm_label": "baz.ts" },
+		{ "id": "baz_helper", "label": "bazHelper", "source_file": "src/baz.ts", "source_location": "L8", "file_type": "code", "community": 3, "norm_label": "bazhelper" },
+		{ "id": "note_doc", "label": "design note", "source_file": "docs/note.md", "source_location": "L1", "file_type": "document", "community": 4, "norm_label": "design note" }
+	],
+	"links": [
+		{ "source": "file_foo", "target": "fooclass", "relation": "contains", "confidence": "EXTRACTED", "confidence_score": 1.0, "source_file": "src/foo.ts", "source_location": "L5", "weight": 1 },
+		{ "source": "fooclass", "target": "foo_method_a", "relation": "method", "confidence": "EXTRACTED", "confidence_score": 1.0, "source_file": "src/foo.ts", "source_location": "L10", "weight": 1 },
+		{ "source": "fooclass", "target": "foo_method_b", "relation": "method", "confidence": "EXTRACTED", "confidence_score": 1.0, "source_file": "src/foo.ts", "source_location": "L20", "weight": 1 },
+		{ "source": "foo_method_a", "target": "foo_method_b", "relation": "calls", "confidence": "EXTRACTED", "confidence_score": 1.0, "source_file": "src/foo.ts", "source_location": "L12", "weight": 1 },
+		{ "source": "file_bar", "target": "file_foo", "relation": "imports_from", "confidence": "EXTRACTED", "confidence_score": 1.0, "source_file": "src/bar.ts", "source_location": "L1", "weight": 1 },
+		{ "source": "barclass", "target": "fooclass", "relation": "inherits", "confidence": "EXTRACTED", "confidence_score": 1.0, "source_file": "src/bar.ts", "source_location": "L5", "weight": 1 },
+		{ "source": "bar_method_c", "target": "foo_method_a", "relation": "implements", "confidence": "EXTRACTED", "confidence_score": 1.0, "source_file": "src/bar.ts", "source_location": "L10", "weight": 1 },
+		{ "source": "file_bar", "target": "barclass", "relation": "contains", "confidence": "EXTRACTED", "confidence_score": 1.0, "source_file": "src/bar.ts", "source_location": "L5", "weight": 1 },
+		{ "source": "barclass", "target": "bar_method_c", "relation": "method", "confidence": "EXTRACTED", "confidence_score": 1.0, "source_file": "src/bar.ts", "source_location": "L10", "weight": 1 },
+		{ "source": "file_baz", "target": "fooclass", "relation": "uses", "confidence": "EXTRACTED", "confidence_score": 1.0, "source_file": "src/baz.ts", "source_location": "L3", "weight": 1 },
+		{ "source": "baz_helper", "target": "foo_method_a", "relation": "references", "confidence": "EXTRACTED", "confidence_score": 1.0, "source_file": "src/baz.ts", "source_location": "L9", "weight": 1 },
+		{ "source": "foo_method_a", "target": "bar_method_c", "relation": "semantically_similar_to", "confidence": "INFERRED", "confidence_score": 0.85, "source_file": "src/foo.ts", "source_location": "L10", "weight": 1 },
+		{ "source": "foo_method_b", "target": "baz_helper", "relation": "conceptually_related_to", "confidence": "INFERRED", "confidence_score": 0.7, "source_file": "src/foo.ts", "source_location": "L20", "weight": 1 },
+		{ "source": "foo_method_a", "target": "baz_helper", "relation": "shares_data_with", "confidence": "INFERRED", "confidence_score": 0.65, "source_file": "src/foo.ts", "source_location": "L10", "weight": 1 },
+		{ "source": "note_doc", "target": "fooclass", "relation": "rationale_for", "confidence": "INFERRED", "confidence_score": 0.9, "source_file": "docs/note.md", "source_location": "L4", "weight": 1 },
+		{ "source": "note_doc", "target": "file_foo", "relation": "cites", "confidence": "INFERRED", "confidence_score": 0.8, "source_file": "docs/note.md", "source_location": "L7", "weight": 1 },
+		{ "source": "fooclass", "target": "fooclass", "relation": "calls", "confidence": "EXTRACTED", "confidence_score": 1.0, "source_file": "src/foo.ts", "source_location": "L7", "weight": 1 }
+	],
+	"hyperedges": [
+		{
+			"id": "trio_form",
+			"label": "Method trio",
+			"nodes": ["foo_method_a", "foo_method_b", "bar_method_c"],
+			"relation": "form",
+			"confidence": "EXTRACTED",
+			"confidence_score": 0.9,
+			"source_file": "docs/note.md"
+		}
+	]
+}

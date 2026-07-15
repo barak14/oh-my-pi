@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package com.quest.stream;
+
+message Frame {
+  bytes data = 1;
+}
+
+message Ack {
+  uint64 frame_id = 1;
+}
+
+service StreamService {
+  rpc Unary(Frame) returns (Ack);
+  rpc ServerStream(Frame) returns (stream Ack);
+  rpc ClientStream(stream Frame) returns (Ack);
+  rpc BidiStream(stream Frame) returns (stream Ack) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}

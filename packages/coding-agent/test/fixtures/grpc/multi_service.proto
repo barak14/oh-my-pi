@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package com.quest.multi;
+
+message Empty {}
+
+enum Status {
+  UNKNOWN = 0;
+  OK = 1;
+  ERROR = 2;
+}
+
+service Alpha {
+  rpc Ping(Empty) returns (Empty);
+}
+
+service Beta {
+  rpc Pong(Empty) returns (Empty);
+}

@@ -1,11 +1,14 @@
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEnoent, logger, postmortem, ptree, untilAborted } from "@oh-my-pi/pi-utils";
+import { getLspScratchDir, hashPath, isEnoent, logger, postmortem, ptree, untilAborted } from "@oh-my-pi/pi-utils";
 import { MessageFramer } from "../jsonrpc/message-framing";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
 import { applyWorkspaceEdit, type ExecutedWorkspaceChange } from "./edits";
+import { shutdownAllWatchers } from "./graph/watcher";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
 import { connectSharedLspTransport } from "./mux/daemon";
 import type {
+	Diagnostic,
 	LspClient,
 	LspJsonRpcId,
 	LspJsonRpcNotification,
@@ -31,6 +34,24 @@ const fileOperationLocks = new Map<string, Promise<void>>();
 const INIT_FAILURE_BACKOFF_MS = 3 * 60 * 1000;
 const initFailures = new Map<string, { at: number; message: string }>();
 const READER_EXIT_GRACE_MS = 100;
+
+/** Monotonic suffix ensuring each isolated-CWD client gets a distinct scratch
+ *  dir, so a crash-restart or a second omp process on the same workspace never
+ *  shares (and wipes) another live server's working directory. */
+let scratchCwdSeq = 0;
+
+/** Post-ready crash-loop backoff. A server that reaches "ready" then dies
+ *  unexpectedly is recorded here (timestamps per client key). Once
+ *  {@link CRASH_LOOP_THRESHOLD} crashes fall inside the rolling
+ *  {@link CRASH_LOOP_WINDOW_MS} window, `getOrCreateClient` fails fast instead
+ *  of re-spawning — each re-spawn otherwise triggers a full project reload, so
+ *  a crash-looping server (e.g. Roslyn LS choking on a large solution) would
+ *  hammer the machine. Timestamps age out of the window, so the server is
+ *  retried automatically once it stops dying. Init failures are tracked
+ *  separately by {@link initFailures}. */
+const CRASH_LOOP_WINDOW_MS = 10 * 60 * 1000;
+const CRASH_LOOP_THRESHOLD = 3;
+const crashHistory = new Map<string, number[]>();
 
 // Idle timeout configuration (disabled by default)
 let idleTimeoutMs: number | null = null;
@@ -178,6 +199,13 @@ const CLIENT_CAPABILITIES = {
 		},
 		diagnostic: {
 			dynamicRegistration: true,
+			relatedDocumentSupport: false,
+		},
+		callHierarchy: {
+			dynamicRegistration: false,
+		},
+		typeHierarchy: {
+			dynamicRegistration: false,
 		},
 	},
 	window: {
@@ -382,16 +410,23 @@ async function startMessageReader(client: LspClient): Promise<void> {
 									version: params.version ?? null,
 								});
 								client.diagnosticsVersion += 1;
+								client.hasReceivedPushDiagnostics = true;
 							} else if (message.method === "$/progress" && message.params) {
 								const params = message.params as { token: string | number; value?: { kind?: string } };
 								if (params.value?.kind === "begin") {
 									client.activeProgressTokens.add(params.token);
 								} else if (params.value?.kind === "end") {
 									client.activeProgressTokens.delete(params.token);
-									if (client.activeProgressTokens.size === 0) {
+									// Servers with an explicit readiness notification (e.g. Roslyn
+									// LS) emit $/progress before the workspace is queryable —
+									// readiness resolves on that notification (or its cap), never
+									// on progress quiescence.
+									if (client.activeProgressTokens.size === 0 && !client.config.readyNotification) {
 										client.resolveProjectLoaded();
 									}
 								}
+							} else if (client.config.readyNotification && message.method === client.config.readyNotification) {
+								client.resolveProjectLoaded();
 							}
 						}
 					} else if ("id" in message && message.id !== undefined) {
@@ -819,6 +854,10 @@ async function waitForRustAnalyzerWorkspace(client: LspClient, signal?: AbortSig
 
 const PROJECT_LOAD_TIMEOUT_MS = 15_000;
 
+/** Readiness cap for servers that signal readiness via a dedicated
+ *  notification (`ServerConfig.readyNotification`) instead of $/progress. */
+const READY_NOTIFICATION_TIMEOUT_MS = 30_000;
+
 /** Max time to wait for graceful LSP shutdown and process exit. */
 const SHUTDOWN_TIMEOUT_MS = 5_000;
 const EXIT_TIMEOUT_MS = 1_000;
@@ -873,6 +912,28 @@ export async function getOrCreateClient(
 		initFailures.delete(key);
 	}
 
+	// Fail fast when a previously-ready server is crash-looping so we stop
+	// re-spawning it (and reloading its whole project) on every call. Crashes
+	// age out of the rolling window, so the server recovers on its own.
+	const crashes = crashHistory.get(key);
+	if (crashes) {
+		const now = Date.now();
+		const inWindow = crashes.filter(t => now - t < CRASH_LOOP_WINDOW_MS);
+		if (inWindow.length === 0) {
+			crashHistory.delete(key);
+		} else {
+			if (inWindow.length !== crashes.length) crashHistory.set(key, inWindow);
+			if (inWindow.length >= CRASH_LOOP_THRESHOLD) {
+				const retrySecs = Math.ceil((CRASH_LOOP_WINDOW_MS - (now - inWindow[0]!)) / 1000);
+				throw new Error(
+					`LSP server ${config.command} is crash-looping (${inWindow.length} crashes in ` +
+						`${Math.round(CRASH_LOOP_WINDOW_MS / 60000)}m); backing off ~${retrySecs}s. ` +
+						`See the last exit's stderr in the omp log.`,
+				);
+			}
+		}
+	}
+
 	// Create new client with lock
 	const clientPromise = (async () => {
 		const baseCommand = config.resolvedCommand ?? config.command;
@@ -883,15 +944,28 @@ export async function getOrCreateClient(
 			? await getLspmuxCommand(baseCommand, baseArgs)
 			: { command: baseCommand, args: baseArgs };
 
+		// Some servers write toolchain artifacts into their process CWD (Roslyn
+		// LS: MSBuild design-time-build `*.binlog` dirs). Isolate those to a
+		// disposable scratch dir so they never land in the user's workspace —
+		// the real workspace still reaches the server via `rootUri`/`rootPath`/
+		// `workspaceFolders` in the `initialize` request below.
+		let scratchCwd: string | undefined;
+		if (config.spawnInScratchCwd) {
+			scratchCwd = path.join(getLspScratchDir(), `${hashPath(cwd)}-${process.pid}-${scratchCwdSeq++}`);
+			await fs.mkdir(scratchCwd, { recursive: true });
+		}
+
 		// Prefer the broker-shared server unless an external lspmux wrapper is
-		// already multiplexing this command. Any shared-path failure falls back
+		// already multiplexing this command, or the server needs an isolated
+		// scratch CWD (the mux daemon spawns servers in the shared project cwd,
+		// which would defeat that isolation). Any shared-path failure falls back
 		// to a private spawn so LSP never regresses on broker trouble.
 		let proc: LspTransport | null = null;
-		if (sharedLspEnabled && command === baseCommand) {
+		if (sharedLspEnabled && command === baseCommand && scratchCwd === undefined) {
 			proc = await connectSharedLspTransport({ command, args, cwd, env, signal });
 		}
 		proc ??= ptree.spawn([command, ...args], {
-			cwd,
+			cwd: scratchCwd ?? cwd,
 			stdin: "pipe",
 			env: env ? { ...Bun.env, ...env } : undefined,
 		});
@@ -901,7 +975,9 @@ export async function getOrCreateClient(
 			resolveProjectLoaded = resolve;
 		});
 		// Auto-resolve after timeout in case server doesn't use progress tokens
-		const projectLoadTimeout = setTimeout(resolveProjectLoaded, PROJECT_LOAD_TIMEOUT_MS);
+		// (or never sends its configured readiness notification).
+		const projectLoadTimeoutMs = config.readyNotification ? READY_NOTIFICATION_TIMEOUT_MS : PROJECT_LOAD_TIMEOUT_MS;
+		const projectLoadTimeout = setTimeout(resolveProjectLoaded, projectLoadTimeoutMs);
 		const originalResolve = resolveProjectLoaded;
 		resolveProjectLoaded = () => {
 			clearTimeout(projectLoadTimeout);
@@ -912,11 +988,14 @@ export async function getOrCreateClient(
 			name: key,
 			cwd,
 			proc,
+			scratchCwd,
 			config,
 			requestId: 0,
 			diagnostics: new EquivalentUriMap(),
 			diagnosticsVersion: 0,
 			dynamicCapabilityRegistrations: new Map(),
+			hasReceivedPushDiagnostics: false,
+			pullResultIds: new Map(),
 			openFiles: new Map(),
 			pendingRequests: new Map(),
 			messageBuffer: new Uint8Array(0),
@@ -929,17 +1008,44 @@ export async function getOrCreateClient(
 			resolveProjectLoaded,
 		};
 
-		// Register crash recovery - remove client on process exit
-		proc.exited.then(() => {
+		// Crash recovery — runs whether `proc.exited` resolves cleanly or
+		// rejects (kill-with-reason path in ptree, or unexpected Bun rejection).
+		// Without dual-handler dispatch a stale client lingers in the registry,
+		// `projectLoaded` never settles, and pending requests hang forever —
+		// which deadlocks any caller awaiting them and can keep the agent
+		// spinning on a tight render loop until the parent process is killed.
+		// Guard the registry deletes by identity so a late exit from a replaced
+		// client can't evict the fresh one that took over its key.
+		const handleClientExit = () => {
 			if (clients.get(key) === client) clients.delete(key);
 			if (clientLocks.get(key) === clientPromise) clientLocks.delete(key);
 			client.resolveProjectLoaded();
+
+			// Surface the crash reason and count it toward crash-loop backoff.
+			// ptree keeps the last 32KB of stderr, which includes any .NET
+			// "Unhandled exception"/"Stack overflow" banner printed before the
+			// runtime aborts — omp otherwise discards it, leaving crashes
+			// undiagnosable. Skip both for an intentional shutdown; only count a
+			// server that had reached ready (init failures use `initFailures`).
+			const rawStderr = proc.peekStderr().trim();
+			if (!client.intentionalExit) {
+				logger.warn("LSP server exited unexpectedly", {
+					server: key,
+					exitCode: proc.exitCode,
+					stderr: rawStderr || "(no stderr captured)",
+				});
+				if (client.reachedReady) {
+					const now = Date.now();
+					const recent = (crashHistory.get(key) ?? []).filter(t => now - t < CRASH_LOOP_WINDOW_MS);
+					recent.push(now);
+					crashHistory.set(key, recent);
+				}
+			}
 
 			// Reject any pending requests — the server is gone, they will never complete.
 			if (client.pendingRequests.size > 0) {
 				// Strip informational log lines (e.g. marksman's [INF]/[DBG] prefix)
 				// — they are startup noise, not actionable errors.
-				const rawStderr = proc.peekStderr().trim();
 				const stderr = rawStderr
 					.split("\n")
 					.filter(line => !/^\[\d{2}:\d{2}:\d{2} (?:INF|DBG|VRB)\]/.test(line))
@@ -954,7 +1060,17 @@ export async function getOrCreateClient(
 				}
 				client.pendingRequests.clear();
 			}
-		});
+
+			// Remove the isolated scratch working dir (and any artifacts the
+			// server dumped into it). Best-effort and idempotent — a crash
+			// respawn gets a fresh dir via the monotonic sequence.
+			if (client.scratchCwd !== undefined) {
+				const dir = client.scratchCwd;
+				client.scratchCwd = undefined;
+				void fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+			}
+		};
+		proc.exited.then(handleClientExit, handleClientExit);
 
 		// Start background message reader
 		startMessageReader(client);
@@ -991,7 +1107,12 @@ export async function getOrCreateClient(
 				signal,
 			);
 
+			// Generic post-init bring-up (e.g. Roslyn LS solution/open) — after
+			// `initialized`, before the client is published as ready.
+			await sendPostInitNotifications(client, signal);
+
 			client.status = "ready";
+			client.reachedReady = true;
 			// Publish only after init succeeds: pre-init clients are reachable
 			// solely through clientLocks, so concurrent callers (warmup vs first
 			// tool call) wait for init instead of using an unacknowledged client.
@@ -1041,6 +1162,245 @@ export async function getActiveOrPendingClient(
 	} catch {
 		throwIfAborted(signal);
 		return undefined;
+	}
+}
+
+// =============================================================================
+// Post-init lifecycle (generic server bring-up)
+// =============================================================================
+
+// biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal — runtime interpolation token, not a template
+const SOLUTION_URI_TOKEN = "${SOLUTION_URI}";
+// biome-ignore lint/suspicious/noTemplateCurlyInString: intentional literal — runtime interpolation token, not a template
+const PROJECT_URIS_TOKEN = "${PROJECT_URIS}";
+const MAX_PROJECT_URIS = 32;
+
+interface WorkspaceTokens {
+	solutionUri?: string;
+	projectUris: string[];
+}
+
+/**
+ * Resolve workspace-token values for post-init notification interpolation.
+ * `${SOLUTION_URI}` = first `*.sln`/`*.slnx` directly at the workspace root
+ * (alphabetical for determinism). `${PROJECT_URIS}` = workspace `*.csproj`
+ * URIs, resolved ONLY when no solution exists — fallback semantics, because
+ * the consumer contract (Roslyn LS `solution/open` / `project/open`) is
+ * one-or-the-other, never both.
+ */
+async function resolveWorkspaceTokens(cwd: string): Promise<WorkspaceTokens> {
+	let entries: string[];
+	try {
+		entries = await fs.readdir(cwd);
+	} catch {
+		return { projectUris: [] };
+	}
+	const solutions = entries.filter(entry => entry.endsWith(".sln") || entry.endsWith(".slnx")).sort();
+	if (solutions.length > 0) {
+		return { solutionUri: fileToUri(path.join(cwd, solutions[0])), projectUris: [] };
+	}
+	const projectUris: string[] = [];
+	const glob = new Bun.Glob("**/*.csproj");
+	for await (const match of glob.scan({ cwd, onlyFiles: true })) {
+		const segments = match.split(/[\\/]/);
+		if (segments.includes("bin") || segments.includes("obj") || segments.includes("node_modules")) continue;
+		projectUris.push(fileToUri(path.join(cwd, match)));
+		if (projectUris.length >= MAX_PROJECT_URIS) break;
+	}
+	projectUris.sort();
+	return { projectUris };
+}
+
+/**
+ * Substitute workspace tokens in a notification params tree. `missing: true`
+ * when a referenced token has no value — the caller skips that notification.
+ */
+function interpolateWorkspaceTokens(value: unknown, tokens: WorkspaceTokens): { value: unknown; missing: boolean } {
+	let missing = false;
+	const walk = (node: unknown): unknown => {
+		if (typeof node === "string") {
+			if (node === SOLUTION_URI_TOKEN) {
+				if (!tokens.solutionUri) {
+					missing = true;
+					return node;
+				}
+				return tokens.solutionUri;
+			}
+			if (node === PROJECT_URIS_TOKEN) {
+				if (tokens.projectUris.length === 0) {
+					missing = true;
+					return node;
+				}
+				return tokens.projectUris;
+			}
+			if (node.includes(SOLUTION_URI_TOKEN)) {
+				if (!tokens.solutionUri) {
+					missing = true;
+					return node;
+				}
+				return node.replaceAll(SOLUTION_URI_TOKEN, tokens.solutionUri);
+			}
+			return node;
+		}
+		if (Array.isArray(node)) return node.map(walk);
+		if (node && typeof node === "object") {
+			const out: Record<string, unknown> = {};
+			for (const [key, entry] of Object.entries(node)) out[key] = walk(entry);
+			return out;
+		}
+		return node;
+	};
+	const result = walk(value);
+	return { value: result, missing };
+}
+
+/**
+ * Send configured post-init notifications ({@link ServerConfig.postInitNotifications}).
+ * Best-effort per notification: unresolvable tokens skip it, send failures
+ * degrade to a log — server bring-up must not fail client creation.
+ */
+async function sendPostInitNotifications(client: LspClient, signal?: AbortSignal): Promise<void> {
+	const notifications = client.config.postInitNotifications;
+	if (!notifications || notifications.length === 0) return;
+	const tokens = await resolveWorkspaceTokens(client.cwd);
+	for (const notification of notifications) {
+		const { value, missing } = interpolateWorkspaceTokens(notification.params, tokens);
+		if (missing) {
+			logger.debug("LSP post-init notification skipped: unresolved workspace token", {
+				server: client.name,
+				method: notification.method,
+			});
+			continue;
+		}
+		try {
+			await sendNotification(client, notification.method, value, signal);
+		} catch (err) {
+			logger.warn("LSP post-init notification failed", {
+				server: client.name,
+				method: notification.method,
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
+	}
+}
+
+// =============================================================================
+// Pull Diagnostics (textDocument/diagnostic, workspace/diagnostic)
+// =============================================================================
+
+/** True when the server's diagnostic provider supports workspace-wide pulls. */
+export function supportsWorkspacePullDiagnostics(client: LspClient): boolean {
+	const provider = client.serverCapabilities?.diagnosticProvider;
+	return typeof provider === "object" && provider !== null && provider.workspaceDiagnostics === true;
+}
+
+interface DocumentDiagnosticReport {
+	kind?: "full" | "unchanged";
+	resultId?: string;
+	items?: Diagnostic[];
+}
+
+interface WorkspaceDiagnosticReportItem extends DocumentDiagnosticReport {
+	uri: string;
+	version?: number | null;
+}
+
+const PULL_DIAGNOSTICS_TIMEOUT_MS = 10_000;
+const WORKSPACE_PULL_DIAGNOSTICS_TIMEOUT_MS = 30_000;
+
+/**
+ * Pull diagnostics for one document (`textDocument/diagnostic`) and feed the
+ * same per-URI store the push path fills, so waiters/ledger/writethrough stay
+ * engine-agnostic. Per-server storage is last-writer-replace — push and pull
+ * results never merge, so servers advertising both cannot double-count.
+ * Returns true when the store now reflects a server-fresh result.
+ */
+export async function pullDocumentDiagnostics(
+	client: LspClient,
+	uri: string,
+	signal?: AbortSignal,
+	timeoutMs?: number,
+): Promise<boolean> {
+	if (!supportsDocumentDiagnostics(client)) return false;
+	try {
+		const report = (await sendRequest(
+			client,
+			"textDocument/diagnostic",
+			{ textDocument: { uri }, previousResultId: client.pullResultIds.get(uri) },
+			signal,
+			timeoutMs ?? PULL_DIAGNOSTICS_TIMEOUT_MS,
+		)) as DocumentDiagnosticReport | undefined;
+		if (!report) return false;
+		if (report.resultId) client.pullResultIds.set(uri, report.resultId);
+		const documentVersion = client.openFiles.get(uri)?.version ?? null;
+		if (report.kind === "unchanged") {
+			// Server re-validated against current content: current set is fresh.
+			const stored = client.diagnostics.get(uri);
+			if (stored) {
+				stored.version = documentVersion;
+			} else {
+				client.diagnostics.set(uri, { diagnostics: [], version: documentVersion });
+			}
+			client.diagnosticsVersion += 1;
+			return true;
+		}
+		client.diagnostics.set(uri, { diagnostics: report.items ?? [], version: documentVersion });
+		client.diagnosticsVersion += 1;
+		return true;
+	} catch (err) {
+		if (signal?.aborted) throw abortReason(signal);
+		logger.debug("LSP pull diagnostics failed", {
+			server: client.name,
+			error: err instanceof Error ? err.message : String(err),
+		});
+		return false;
+	}
+}
+
+/**
+ * Workspace-wide diagnostics pull (`workspace/diagnostic`). Feeds each
+ * per-document report into the same store as push/document-pull. Returns the
+ * URIs the server reported on, or null when unsupported/failed (callers fall
+ * back to other strategies). v1 awaits the final response and tolerates —
+ * but does not stream — $/progress partial results; a server that only
+ * delivers partials times out harmlessly into the fallback.
+ */
+export async function pullWorkspaceDiagnostics(
+	client: LspClient,
+	signal?: AbortSignal,
+	timeoutMs?: number,
+): Promise<string[] | null> {
+	if (!supportsWorkspacePullDiagnostics(client)) return null;
+	try {
+		const previousResultIds = Array.from(client.pullResultIds, ([uri, value]) => ({ uri, value }));
+		const response = (await sendRequest(
+			client,
+			"workspace/diagnostic",
+			{ previousResultIds },
+			signal,
+			timeoutMs ?? WORKSPACE_PULL_DIAGNOSTICS_TIMEOUT_MS,
+		)) as { items?: WorkspaceDiagnosticReportItem[] } | undefined;
+		if (!response?.items) return null;
+		const touched: string[] = [];
+		for (const item of response.items) {
+			if (!item?.uri) continue;
+			if (item.resultId) client.pullResultIds.set(item.uri, item.resultId);
+			if (item.kind === "unchanged") {
+				if (client.diagnostics.has(item.uri)) touched.push(item.uri);
+				continue;
+			}
+			client.diagnostics.set(item.uri, { diagnostics: item.items ?? [], version: item.version ?? null });
+			touched.push(item.uri);
+		}
+		client.diagnosticsVersion += 1;
+		return touched;
+	} catch (err) {
+		if (signal?.aborted) throw abortReason(signal);
+		logger.debug("LSP workspace pull diagnostics failed", {
+			server: client.name,
+			error: err instanceof Error ? err.message : String(err),
+		});
+		return null;
 	}
 }
 
@@ -1126,6 +1486,31 @@ export async function waitForProjectLoaded(client: LspClient, signal?: AbortSign
 	if (isRustAnalyzerClient(client)) {
 		await waitForRustAnalyzerWorkspace(client, signal);
 	}
+}
+
+/** Bound for waiting out active indexing before answering an explicit
+ *  diagnostics request. Correctness over latency (spec: noise-control S3). */
+export const DIAGNOSTICS_INDEXING_PATIENCE_MS = 60_000;
+
+const INDEXING_SETTLE_POLL_MS = 250;
+
+/**
+ * Wait until no client in `clients` has active $/progress work, bounded by
+ * `boundMs`. Returns true when settled, false on bound/abort with work
+ * still active. Never spawns servers — callers pass already-live clients.
+ */
+export async function waitForIndexingSettled(
+	clients: readonly LspClient[],
+	boundMs: number,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	const deadline = Date.now() + boundMs;
+	while (Date.now() < deadline) {
+		if (signal?.aborted) return false;
+		if (clients.every(c => c.activeProgressTokens.size === 0)) return true;
+		await Bun.sleep(INDEXING_SETTLE_POLL_MS);
+	}
+	return clients.every(c => c.activeProgressTokens.size === 0);
 }
 
 /**
@@ -1369,6 +1754,9 @@ async function waitForExit(client: LspClient, timeoutMs: number): Promise<boolea
 export async function shutdownClientInstance(client: LspClient): Promise<boolean> {
 	if (clients.get(client.name) === client) clients.delete(client.name);
 
+	// Mark before any kill so the exit handler treats this as an intentional
+	// shutdown (no crash-loop count, no scary stderr log).
+	client.intentionalExit = true;
 	const err = new Error("LSP client shutdown");
 	for (const pending of Array.from(client.pendingRequests.values())) {
 		pending.reject(err);
@@ -1580,6 +1968,64 @@ export function getActiveClients(): LspServerStatus[] {
 	}));
 }
 
+/**
+ * Return all currently-active LSP clients whose configured file
+ * extensions include at least one extension mapping to the requested
+ * LSP language id (e.g. `cpp`, `kotlin`, `java`).
+ *
+ * Used by cross-language protocol pivots (JNI, HIDL, gRPC, AIDL) that
+ * need a session for a specific language without spawning one. Returns
+ * an empty array when no matching client is active — callers fall back
+ * to text-scan paths.
+ */
+export function getClientByLanguage(lang: string): LspClient[] {
+	return selectClientsByLanguages(clients.values(), [lang]);
+}
+
+/**
+ * Pure selector: filter `clientsIter` to clients whose configured file
+ * extensions cover at least one of `langs` (per `detectLanguageId`).
+ * Deduped by client identity. Exported for unit tests; production code
+ * goes through {@link getClientByLanguage} / {@link getClientByLanguages}.
+ */
+export function selectClientsByLanguages(clientsIter: Iterable<LspClient>, langs: readonly string[]): LspClient[] {
+	if (langs.length === 0) return [];
+	const out: LspClient[] = [];
+	const seen = new Set<LspClient>();
+	for (const client of clientsIter) {
+		if (seen.has(client)) continue;
+		for (const ext of client.config.fileTypes) {
+			// detectLanguageId expects a path; build a synthetic one.
+			const id = detectLanguageId(`x${ext}`);
+			if (langs.includes(id)) {
+				out.push(client);
+				seen.add(client);
+				break;
+			}
+		}
+	}
+	return out;
+}
+
+/**
+ * Plural form of {@link getClientByLanguage}: fan out across multiple
+ * LSP language ids and return the union of matching clients, deduped
+ * by client identity. One clangd may serve `cpp` and `c` simultaneously
+ * — a single client appears once in the result.
+ */
+export function getClientByLanguages(langs: readonly string[]): LspClient[] {
+	return selectClientsByLanguages(clients.values(), langs);
+}
+
+/**
+ * Return every currently-active LSP client regardless of language.
+ * Used by cross-language actions (inspect and hierarchy queries) that need to fan
+ * out a workspace/symbol query to all available servers.
+ */
+export function getAllLspClients(): LspClient[] {
+	return Array.from(clients.values());
+}
+
 // =============================================================================
 // Process Cleanup
 // =============================================================================
@@ -1595,7 +2041,9 @@ export function getActiveClients(): LspServerStatus[] {
 // loop drains with no more work, distinct from signal delivery.
 if (typeof process !== "undefined") {
 	process.on("beforeExit", () => {
-		void shutdownAll();
+		void Promise.allSettled([shutdownAll(), shutdownAllWatchers()]);
 	});
-	postmortem.register("lsp-shutdown", () => shutdownAll());
+	postmortem.register("lsp-shutdown", async () => {
+		await Promise.allSettled([shutdownAll(), shutdownAllWatchers()]);
+	});
 }

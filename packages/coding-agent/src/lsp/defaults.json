@@ -501,5 +501,59 @@
 		"fileTypes": [".swift"],
 		"rootMarkers": [".swiftlint.yml", ".swiftlint.yaml", "Package.swift", "*.xcodeproj"],
 		"isLinter": true
+	},
+	"roslyn": {
+		"command": "roslyn-language-server",
+		"args": ["--stdio", "--logLevel=Information"],
+		"fileTypes": [".cs", ".csx", ".cshtml", ".razor"],
+		"rootMarkers": ["*.sln", "*.slnx", "*.csproj", ".git"],
+		"priority": 10,
+		"spawnInScratchCwd": true,
+		"postInitNotifications": [
+			{ "method": "solution/open", "params": { "solution": "${SOLUTION_URI}" } },
+			{ "method": "project/open", "params": { "projects": "${PROJECT_URIS}" } }
+		],
+		"readyNotification": "workspace/projectInitializationComplete",
+		"settings": {
+			"csharp|background_analysis.dotnet_compiler_diagnostics_scope": "fullSolution",
+			"csharp|background_analysis.dotnet_analyzer_diagnostics_scope": "fullSolution"
+		}
+	},
+	"lemminx": {
+		"command": "lemminx",
+		"args": [],
+		"fileTypes": [".xml", ".xsd", ".xsl", ".xslt", ".dtd", ".svg", ".wsdl", ".rng"],
+		"rootMarkers": ["pom.xml", "*.xml", "*.xsd", ".git"]
+	},
+	"buf": {
+		"command": "buf",
+		"args": ["lsp", "serve"],
+		"fileTypes": [".proto"],
+		"rootMarkers": ["buf.yaml", "buf.gen.yaml", "buf.work.yaml", ".git"]
+	},
+	"taplo": {
+		"command": "taplo",
+		"args": ["lsp", "stdio"],
+		"fileTypes": [".toml"],
+		"rootMarkers": ["Cargo.toml", "pyproject.toml", "taplo.toml", ".taplo.toml", ".git"]
+	},
+	"neocmake": {
+		"command": "neocmakelsp",
+		"args": ["stdio"],
+		"fileTypes": ["cmakelists.txt", ".cmake"],
+		"rootMarkers": ["CMakeLists.txt", "CMakePresets.json"]
+	},
+	"gh-actions-language-server": {
+		"command": "gh-actions-language-server",
+		"args": ["--stdio"],
+		"fileTypes": [".yml", ".yaml"],
+		"rootMarkers": [".github/workflows", ".github/actions"],
+		"isLinter": true
+	},
+	"starpls": {
+		"command": "starpls",
+		"args": ["server"],
+		"fileTypes": [".bzl", ".star", ".bazel", "build", "build.bazel", "workspace", "workspace.bazel", "module.bazel"],
+		"rootMarkers": ["WORKSPACE", "WORKSPACE.bazel", "MODULE.bazel", "BUILD", "BUILD.bazel", ".bazelrc"]
 	}
 }

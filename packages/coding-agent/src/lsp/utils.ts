@@ -294,13 +294,22 @@ export function summarizeDiagnosticMessages(messages: string[]): { summary: stri
 // Location Formatting
 // =============================================================================
 
+/** Custom URI scheme Roslyn LS uses for source-generator output documents. */
+const SOURCE_GENERATED_SCHEME = "roslyn-source-generated://";
+
 /**
- * Format a location as file:line:col relative to cwd.
+ * Format a location as file:line:col relative to cwd. Source-generated
+ * documents (Roslyn LS custom scheme) pass through labeled — they have no
+ * on-disk path; content fetch via `sourceGeneratedDocument/_roslyn_getText`
+ * is a documented v2 item.
  */
 export function formatLocation(location: Location, cwd: string): string {
-	const file = formatPathRelativeToCwd(uriToFile(location.uri), cwd);
 	const line = location.range.start.line + 1;
 	const col = location.range.start.character + 1;
+	if (location.uri.startsWith(SOURCE_GENERATED_SCHEME)) {
+		return `${location.uri}:${line}:${col} [source-generated]`;
+	}
+	const file = formatPathRelativeToCwd(uriToFile(location.uri), cwd);
 	return `${file}:${line}:${col}`;
 }
 

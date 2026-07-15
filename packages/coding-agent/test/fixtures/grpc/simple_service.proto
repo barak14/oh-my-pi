@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+package com.quest.config;
+
+option java_package = "com.quest.config";
+option java_outer_classname = "ConfigProto";
+
+import "google/protobuf/empty.proto";
+
+message ConfigRequest {
+  string key = 1;
+}
+
+message ConfigResponse {
+  string value = 1;
+}
+
+service ConfigService {
+  rpc GetConfig(ConfigRequest) returns (ConfigResponse);
+  rpc DeleteConfig(ConfigRequest) returns (.google.protobuf.Empty);
+}
