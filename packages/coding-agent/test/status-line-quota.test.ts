@@ -22,12 +22,19 @@ function makeCtx(opts: {
 	modelId?: string;
 	usageCache?: UsageCache;
 	quota?: { showReset?: boolean };
+	activeIdentity?: { accountId?: string; email?: string; orgId?: string };
 }): SegmentContext {
 	return {
 		session: {
 			state: opts.provider ? { model: { provider: opts.provider, id: opts.modelId } } : {},
+			sessionId: "session-1",
 			isFastModeEnabled: () => false,
-			modelRegistry: { isUsingOAuth: () => false },
+			modelRegistry: {
+				isUsingOAuth: () => false,
+				authStorage: {
+					getOAuthAccountIdentity: () => opts.activeIdentity,
+				},
+			},
 			sessionManager: undefined,
 		} as unknown as SegmentContext["session"],
 		activeRepo: null,
@@ -142,6 +149,34 @@ describe("status line quota segment", () => {
 		const cache = await primedCache([anthropicReport({ fiveHourPct: 0.2 })]);
 		const rendered = renderSegment("quota", makeCtx({ provider: "openai-codex", usageCache: cache }));
 		expect(rendered.visible).toBe(false);
+	});
+
+	it("renders the active account's quota when multiple accounts share a provider", async () => {
+		const cache = await primedCache([
+			{
+				...anthropicReport({ fiveHourPct: 0 }),
+				metadata: { email: "other@example.test", accountId: "account-other", orgId: "org-other" },
+			},
+			{
+				...anthropicReport({ fiveHourPct: 0.22 }),
+				metadata: { email: "active@example.test", accountId: "account-active", orgId: "org-active" },
+			},
+		]);
+		const rendered = renderSegment(
+			"quota",
+			makeCtx({
+				provider: "anthropic",
+				usageCache: cache,
+				quota: { showReset: false },
+				activeIdentity: {
+					email: "active@example.test",
+					accountId: "account-active",
+					orgId: "org-active",
+				},
+			}),
+		);
+
+		expect(stripAnsi(rendered.content)).toContain("5h 22%");
 	});
 
 	it("renders one bar per window, shorter window first", async () => {

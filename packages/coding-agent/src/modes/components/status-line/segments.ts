@@ -810,7 +810,11 @@ const quotaSegment: StatusLineSegment = {
 		const provider = model?.provider;
 		if (!cache || !provider) return { content: "", visible: false };
 
-		const report = cache.getReport(provider);
+		const activeIdentity = ctx.session.modelRegistry.authStorage.getOAuthAccountIdentity(
+			provider,
+			ctx.session.sessionId,
+		);
+		const report = cache.getReport(provider, activeIdentity);
 		if (!report) return { content: "", visible: false };
 
 		// Active model family (fable/opus/sonnet/mythos) keys which tier-scoped

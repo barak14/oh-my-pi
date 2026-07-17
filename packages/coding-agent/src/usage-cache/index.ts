@@ -28,7 +28,7 @@
  *   `undefined` (signalling "stale, treat as unknown").
  */
 
-import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
+import type { OAuthAccountIdentity, UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
 import type { Settings } from "../config/settings";
 import {
 	DEFAULT_BUCKET_THRESHOLDS,
@@ -36,6 +36,7 @@ import {
 	DEFAULT_USAGE_CACHE_TTL_MS,
 	type RouterTierThresholds,
 } from "../config/settings-schema";
+import { reportMatchesActiveAccount } from "../slash-commands/helpers/active-oauth-account";
 
 /**
  * Tier the resolver should treat the provider as being in. Computed
@@ -281,14 +282,17 @@ export class UsageCache {
 
 	/**
 	 * Synchronous read of the full cached report for a provider, when
-	 * the cache is fresh. Returns `undefined` when the cache is empty,
-	 * expired, or has no report for the provider. The status-line quota
-	 * segment uses this to render every limit window, not just the
-	 * worst bucket exposed by `getProviderUtilization`.
+	 * the cache is fresh. When `identity` is supplied, only that account's
+	 * report can match; a missing account report never falls back to a sibling.
+	 * Returns `undefined` when the cache is empty, expired, or has no matching
+	 * report. The status-line quota segment uses this to render every limit
+	 * window, not just the worst bucket exposed by `getProviderUtilization`.
 	 */
-	getReport(providerId: string): UsageReport | undefined {
+	getReport(providerId: string, identity?: OAuthAccountIdentity): UsageReport | undefined {
 		if (!this.#cached || this.#isExpired()) return undefined;
-		return this.#cached.reports.find(r => r.provider === providerId);
+		return this.#cached.reports.find(
+			report => report.provider === providerId && (!identity || reportMatchesActiveAccount(report, identity)),
+		);
 	}
 
 	/** Last fetch timestamp (ms epoch), or `undefined` if cache is empty. */
