@@ -234,19 +234,41 @@ export class UsageCache {
 	}
 
 	/**
-	 * Synchronous read against the cache. Returns `undefined` when:
+	 * Synchronous read against the cache. Multi-account providers resolve to
+	 * the least-throttled reporting account: model-chain routing must preserve
+	 * the provider while any sibling credential still has usable quota, then
+	 * let AuthStorage's credential ranking pick that sibling. Returns
+	 * `undefined` when:
 	 * - The cache is empty (no successful fetch yet).
 	 * - The cache is expired (treat as unknown until next refresh).
 	 * - The provider has no report (not authenticated, no fetcher).
-	 * - The provider's report has no computable utilisation buckets.
+	 * - The provider's reports have no computable utilisation buckets.
 	 *
 	 * Callers MUST NOT penalise a provider on `undefined`.
 	 */
 	getProviderUtilization(providerId: string): ProviderUtilization | undefined {
 		if (!this.#cached || this.#isExpired()) return undefined;
-		const report = this.#cached.reports.find(r => r.provider === providerId);
-		if (!report) return undefined;
-		return computeWorstBucket(report);
+		const overrides = this.#settings?.get("routing.bucketThresholds") as
+			| Record<string, RouterTierThresholds>
+			| undefined;
+		let best: ProviderUtilization | undefined;
+		let bestTierRank = Number.POSITIVE_INFINITY;
+		for (const report of this.#cached.reports) {
+			if (report.provider !== providerId) continue;
+			const utilization = computeWorstBucket(report);
+			if (!utilization) continue;
+			const thresholds = resolveBucketThresholds(utilization.worstBucketId, overrides);
+			const tierRank = TIER_RANK[tierFor(utilization.worstBucketPct, thresholds)];
+			if (
+				tierRank < bestTierRank ||
+				(tierRank === bestTierRank &&
+					utilization.worstBucketPct < (best?.worstBucketPct ?? Number.POSITIVE_INFINITY))
+			) {
+				best = utilization;
+				bestTierRank = tierRank;
+			}
+		}
+		return best;
 	}
 
 	/**

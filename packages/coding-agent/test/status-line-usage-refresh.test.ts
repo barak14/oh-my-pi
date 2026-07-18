@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
+import type { UsageReport } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CodexResetFireworksEvent } from "@oh-my-pi/pi-coding-agent/modes/components/codex-reset-fireworks";
 import { StatusLineComponent } from "@oh-my-pi/pi-coding-agent/modes/components/status-line";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/modes/theme/theme";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { UsageCache } from "@oh-my-pi/pi-coding-agent/usage-cache";
 
 async function flushMicrotasks(): Promise<void> {
 	await Promise.resolve();
@@ -40,7 +42,7 @@ function makeSession(fetchUsageReports: (signal?: AbortSignal) => Promise<unknow
 	} as unknown as AgentSession;
 }
 
-function usageReport(percent: number): unknown[] {
+function usageReport(percent: number, account?: { accountId: string; email: string }): UsageReport[] {
 	return [
 		{
 			provider: "anthropic",
@@ -54,6 +56,7 @@ function usageReport(percent: number): unknown[] {
 					amount: { unit: "percent", usedFraction: percent / 100 },
 				},
 			],
+			metadata: account,
 		},
 	];
 }
@@ -570,5 +573,49 @@ describe("StatusLineComponent usage refresh", () => {
 		expect(calls).toBe(3);
 		expect(events).toEqual([]);
 		component.dispose();
+	});
+
+	it("refreshes the quota segment immediately when account fallback changes the active identity", async () => {
+		let calls = 0;
+		let activeAccount = { accountId: "account-a", email: "a@example.com" };
+		const cache = new UsageCache(async () => {
+			calls++;
+			return usageReport(activeAccount.accountId === "account-a" ? 96 : 23, activeAccount);
+		});
+		await cache.prime();
+		const base = makeSession(async () => []) as unknown as Record<string, unknown>;
+		base.sessionId = "session-1";
+		base.state = {
+			messages: [],
+			model: { contextWindow: 200_000, provider: "anthropic", id: "claude-fable-5" },
+		};
+		base.model = { contextWindow: 200_000, provider: "anthropic", id: "claude-fable-5" };
+		base.modelRegistry = {
+			authStorage: {
+				getOAuthAccountIdentity: () => activeAccount,
+			},
+		};
+		base.getUsageCache = () => cache;
+		const component = new StatusLineComponent(base as unknown as AgentSession);
+		component.updateSettings({
+			preset: "custom",
+			leftSegments: ["quota"],
+			rightSegments: [],
+			separator: "powerline-thin",
+		});
+
+		expect(calls).toBe(1);
+		expect(plain(component.getTopBorder(80).content)).toContain("5h 96%");
+
+		// Account A exhausts quota and the resolver rotates the session to B
+		// while the session-level UsageCache is still fresh.
+		activeAccount = { accountId: "account-b", email: "b@example.com" };
+		component.getTopBorder(80);
+		await flushMicrotasks();
+
+		expect(calls).toBe(2);
+		const content = plain(component.getTopBorder(80).content);
+		expect(content).toContain("5h 23%");
+		expect(content).not.toContain("5h 96%");
 	});
 });

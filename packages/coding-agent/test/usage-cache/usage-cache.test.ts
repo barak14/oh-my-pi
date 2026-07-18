@@ -21,7 +21,7 @@
 import { describe, expect, it, mock } from "bun:test";
 import type { UsageReport } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { resolveBucketThresholds, tierFor, UsageCache } from "@oh-my-pi/pi-coding-agent/usage-cache";
+import { resolveBucketThresholds, resolveRouting, tierFor, UsageCache } from "@oh-my-pi/pi-coding-agent/usage-cache";
 
 // ────────────────────────────────────────────────────────────────────────────
 // Test fixtures — match the real `limit.id` shapes from packages/ai/src/usage/
@@ -182,6 +182,35 @@ describe("UsageCache — bucket math", () => {
 		]);
 		await cache.prime();
 		expect(cache.getProviderUtilization("anthropic")).toBeUndefined();
+	});
+});
+
+describe("UsageCache — multi-account provider routing", () => {
+	it("keeps Anthropic ahead of Codex while a sibling Anthropic account has quota", async () => {
+		const cache = new UsageCache(async () => [
+			{
+				...claudeReport({ fiveHourPct: 1, sevenDayPct: 0.39 }),
+				metadata: { accountId: "work-account", email: "work@example.com" },
+			},
+			{
+				...claudeReport({ fiveHourPct: 0.58, sevenDayPct: 0.12 }),
+				metadata: { accountId: "personal-account", email: "personal@example.com" },
+			},
+			codexReport({ primaryPct: 0.1, secondaryPct: 0.1 }),
+		]);
+		await cache.prime();
+		const settings = Settings.isolated();
+		settings.set("routing.policy", "auto");
+
+		const decision = resolveRouting({
+			chain: ["anthropic/claude-fable-5", "openai-codex/gpt-5.3-codex"],
+			settings,
+			usageCache: cache,
+		});
+
+		expect(cache.getProviderUtilization("anthropic")?.worstBucketPct).toBe(0.58);
+		expect(decision.chosenPattern).toBe("anthropic/claude-fable-5");
+		expect(decision.diverged).toBe(false);
 	});
 });
 

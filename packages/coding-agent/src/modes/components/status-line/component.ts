@@ -405,6 +405,7 @@ export class StatusLineComponent implements Component {
 	#activeRepoCache: ActiveRepoCache | undefined;
 
 	#usageRefreshInFlight: boolean = false;
+	#quotaUsageContextKey: string | undefined;
 	// Git status caching (1s TTL)
 	#cachedGitStatus: { staged: number; unstaged: number; untracked: number } | null = null;
 	#cachedGitStatusCwd: string | undefined = undefined;
@@ -801,6 +802,7 @@ export class StatusLineComponent implements Component {
 		this.#cachedUsage = null;
 		this.#usageFetchedAt = 0;
 		this.#usageInFlight = false;
+		this.#quotaUsageContextKey = undefined;
 		this.#contextUsageCache = undefined;
 		this.#lastTokensPerSecond = null;
 		this.#lastTokensPerSecondTimestamp = null;
@@ -1723,16 +1725,23 @@ export class StatusLineComponent implements Component {
 		const cache = this.session.getUsageCache?.();
 		if (!cache) return undefined;
 		if (!this.#quotaSegmentActive()) return cache;
-		if (this.#usageRefreshInFlight || cache.isFresh) return cache;
+
+		const usageContextKey = this.#getUsageContextKey(this.session);
+		const accountChanged = this.#quotaUsageContextKey !== undefined && this.#quotaUsageContextKey !== usageContextKey;
+		// If identity changes while another refresh is in flight, retain the old
+		// key. Its completion requests a redraw, which then observes the change
+		// and performs the required account-specific refresh.
+		if (this.#usageRefreshInFlight) return cache;
+		this.#quotaUsageContextKey = usageContextKey;
+		if (!accountChanged && cache.isFresh) return cache;
 
 		this.#usageRefreshInFlight = true;
 		const before = cache.lastFetchedAt;
-		void cache
-			.prime()
+		void (accountChanged ? cache.refresh() : cache.prime())
 			.catch(() => {})
 			.finally(() => {
 				this.#usageRefreshInFlight = false;
-				if (cache.lastFetchedAt !== before) {
+				if (accountChanged || cache.lastFetchedAt !== before) {
 					this.#onUsageChange?.();
 				}
 			});
