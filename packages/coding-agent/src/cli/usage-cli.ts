@@ -322,50 +322,40 @@ export function collectUnreportedAccounts(
 		const providerReports = byProvider.get(account.provider) ?? [];
 		if (providerReports.length === 0) return true;
 		if (account.type === "api_key") return false;
-		// Org-decisive attribution when EITHER side carries an org (Anthropic
-		// multi-subscription): two orgs share every other identifier, so an
-		// org-scoped account is covered only by its own org's report, and an
-		// org-less legacy account is never covered by an org-attributed sibling
-		// report — its own fetch failing must surface as "no usage data". Its
-		// own ORG-LESS report still covers it, though: a mixed pool (fresh
-		// org-scoped logins beside pre-org-capture rows) must not duplicate
-		// every legacy account. The shared org is a GATE, not a match: two Team
-		// members share the org id while drawing on per-user pools, so coverage
-		// also requires the account's own base identity inside the same-org
-		// subset (an org-only account, with no base identifiers, is covered by
-		// any same-org report). The email/account fallback below applies only
-		// when both sides are org-less.
+		// Org attribution is decided PER REPORT (Anthropic multi-subscription):
+		// two orgs share every other identifier, so an org-scoped account is
+		// covered only by its own org's report, and an org-less legacy account
+		// is never covered by an org-attributed report — its own fetch failing
+		// must surface as "no usage data". But a SIBLING's org-attributed
+		// report must not disqualify the org-less (report, account) pair next
+		// to it: gate org presence pairwise, not provider-wide. The shared org
+		// is a GATE, not a match: two Team members share the org id while
+		// drawing on per-user pools, so coverage inside the same org still
+		// requires the account's own base identity (an org-only account, with
+		// no base identifiers, is covered by any same-org report).
 		const accountOrg = account.orgId?.toLowerCase();
 		const ids = [account.email, account.accountId, account.projectId]
 			.filter((value): value is string => typeof value === "string" && value.length > 0)
 			.map(value => value.toLowerCase());
-		const sameOrgReports: UsageReport[] = [];
-		let sawReportOrg = false;
-		for (const report of providerReports) {
+		const reportOrg = (report: UsageReport): string | undefined => {
 			const metaOrg = report.metadata?.orgId;
-			if (typeof metaOrg === "string" && metaOrg) {
-				sawReportOrg = true;
-				if (accountOrg !== undefined && metaOrg.toLowerCase() === accountOrg) sameOrgReports.push(report);
-			}
-		}
-		if (accountOrg || sawReportOrg) {
-			const candidates = accountOrg
-				? sameOrgReports
-				: providerReports.filter(report => {
-						const metaOrg = report.metadata?.orgId;
-						return !(typeof metaOrg === "string" && metaOrg);
-					});
-			if (candidates.length === 0) return true;
+			return typeof metaOrg === "string" && metaOrg ? metaOrg.toLowerCase() : undefined;
+		};
+		if (accountOrg) {
+			const sameOrgReports = providerReports.filter(report => reportOrg(report) === accountOrg);
+			if (sameOrgReports.length === 0) return true;
 			if (ids.length === 0) return false;
-			return !candidates.some(report => {
+			return !sameOrgReports.some(report => {
 				const identifiers = reportIdentifiers(report);
 				return ids.some(id => identifiers.has(id));
 			});
 		}
+		const orglessReports = providerReports.filter(report => reportOrg(report) === undefined);
+		if (orglessReports.length === 0) return true;
 		if (ids.length === 0) return false;
 		const reported = new Set<string>();
 		let anyIdentified = false;
-		for (const report of providerReports) {
+		for (const report of orglessReports) {
 			const identifiers = reportIdentifiers(report);
 			if (identifiers.size > 0) anyIdentified = true;
 			for (const id of identifiers) reported.add(id);

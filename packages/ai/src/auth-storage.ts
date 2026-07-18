@@ -719,8 +719,15 @@ const USAGE_REPORT_CACHE_KEY_VERSION_OVERRIDES: Partial<Record<Provider, number>
 	// account email stop sharing a slot. v3 retires parsed reports created before
 	// Anthropic extra-usage rows existed; header ingestion can otherwise keep
 	// renewing those incomplete reports throughout the 24h last-good retention.
+	// v3 also retires rows whose identity was stamped from the
+	// `anthropic-organization-id` response header (pre-5a54a70e3 binaries wrote
+	// the org uuid as accountId/orgId). The header-ingest merge used to carry
+	// that identity forward on every TTL refresh, so those rows never healed
+	// and the active-account org gate hid the quota segment.
 	anthropic: 3,
 };
+/** Report-metadata keys that attribute a usage report to an account. */
+const USAGE_IDENTITY_METADATA_KEYS = ["accountId", "email", "projectId", "orgId", "orgName"] as const;
 const DEFAULT_OAUTH_REFRESH_TIMEOUT_MS = 10_000;
 const OAUTH_REFRESH_FAILURE_BACKOFF_MS = 5 * 60 * 1000;
 /**
@@ -3598,16 +3605,27 @@ export class AuthStorage {
 			for (const limit of headerLimitsById.values()) {
 				limits.push(limit);
 			}
+			// Identity attribution always follows the credential that produced
+			// these headers — `metadata` above was just re-derived from it. A
+			// prior-wins merge would resurrect stale identity forever: each
+			// ingest re-sets the TTL, so a poisoned row (e.g. org-header-stamped
+			// accountId/orgId from pre-5a54a70e3 binaries) stays fresh, blocks
+			// the clean /usage refetch, and keeps failing active-account match.
+			const mergedMetadata: Record<string, unknown> = {
+				...(report.metadata ?? {}),
+				...(prior.metadata ?? {}),
+				source: prior.metadata?.source,
+				headersUpdatedAt: now,
+			};
+			for (const key of USAGE_IDENTITY_METADATA_KEYS) {
+				if (metadata[key] === undefined) delete mergedMetadata[key];
+				else mergedMetadata[key] = metadata[key];
+			}
 			merged = {
 				...prior,
 				fetchedAt: now,
 				limits,
-				metadata: {
-					...(report.metadata ?? {}),
-					...(prior.metadata ?? {}),
-					source: prior.metadata?.source,
-					headersUpdatedAt: now,
-				},
+				metadata: mergedMetadata,
 			};
 		}
 

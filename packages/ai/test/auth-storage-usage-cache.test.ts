@@ -713,6 +713,42 @@ describe("AuthStorage usage cache: header ingestion", () => {
 		expect(report.metadata?.accountId).toBe("account-1");
 		expect(requireLimit(report, "anthropic:5h").amount.used).toBe(5);
 	});
+	it("re-attributes identity metadata to the active credential when merging onto a stale prior report", async () => {
+		// Regression: cache rows written before the org-header fix (5a54a70e3)
+		// carry the `anthropic-organization-id` response header stamped as both
+		// accountId and orgId. The ingest merge let prior metadata win and
+		// re-set the TTL on every turn, so the poisoned identity never expired,
+		// the clean /usage refetch never ran, and the active-account org gate
+		// hid the quota segment forever.
+		const start = Date.now();
+		const now = vi.spyOn(Date, "now").mockReturnValue(start);
+		expect(await storage.getApiKey("anthropic", "s")).toBe("oat-1");
+		expect(storage.ingestUsageHeaders("anthropic", usageHeaders("0.02", "0.3"), { sessionId: "s" })).toBe(true);
+
+		// Poison the cached entry the way a pre-fix binary wrote it.
+		let poisoned = false;
+		for (const [key, entry] of store.cache) {
+			const payload = JSON.parse(entry.value) as { value?: UsageReport | null };
+			if (payload.value?.metadata?.source !== "ratelimit-headers") continue;
+			payload.value.metadata = {
+				source: "ratelimit-headers",
+				accountId: "org-uuid-1234",
+				email: "a@example.com",
+				orgId: "org-uuid-1234",
+			};
+			store.cache.set(key, { value: JSON.stringify(payload), expiresAtSec: entry.expiresAtSec });
+			poisoned = true;
+		}
+		expect(poisoned).toBe(true);
+
+		now.mockReturnValue(start + 60_001);
+		expect(storage.ingestUsageHeaders("anthropic", usageHeaders("0.05", "0.6"), { sessionId: "s" })).toBe(true);
+
+		const report = requireAnthropicReport(await storage.fetchUsageReports());
+		expect(report.metadata?.accountId).toBe("account-1");
+		expect(report.metadata?.email).toBe("a@example.com");
+		expect(report.metadata?.orgId).toBeUndefined();
+	});
 
 	it("throttles repeated header ingestion for the same credential cache key", async () => {
 		await storage.getApiKey("anthropic", "s");
@@ -842,7 +878,9 @@ describe("AuthStorage usage cache: header ingestion", () => {
 		expect(calls).toBe(1);
 		expect(mergedReport.fetchedAt).toBeGreaterThan(realReport.fetchedAt);
 		expect(mergedReport.metadata?.email).toBe("a@example.com");
-		expect(mergedReport.metadata?.accountId).toBe("account-a@example.com");
+		// Identity re-attributes to the ingesting credential (account-1), not
+		// the prior report's self-reported accountId.
+		expect(mergedReport.metadata?.accountId).toBe("account-1");
 		expect(mergedReport.metadata?.headersUpdatedAt).toBeGreaterThanOrEqual(beforeIngest);
 		expect(mergedReport.metadata?.source).toBeUndefined();
 		expect(requireLimit(mergedReport, "anthropic:5h").amount.used).toBe(5);

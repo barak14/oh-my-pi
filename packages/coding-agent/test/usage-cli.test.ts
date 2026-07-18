@@ -163,6 +163,38 @@ describe("collectUnreportedAccounts", () => {
 		const orglessAccounts: UsageAccountIdentity[] = [{ provider: "anthropic", type: "oauth", email: shared }];
 		expect(collectUnreportedAccounts([orglessReport], orglessAccounts)).toEqual([]);
 	});
+	it("pairs an org-less account with its org-less report even when an org-attributed sibling report exists", () => {
+		// Regression: a provider-wide "saw any report org" trigger pushed every
+		// org-less account into the org-decisive branch whenever a SIBLING
+		// account's report carried an org — a personal (org-less) credential
+		// next to a work (org-scoped) credential showed "no usage data"
+		// despite its own report matching on email and accountId.
+		const personal: UsageAccountIdentity = {
+			provider: "anthropic",
+			type: "oauth",
+			email: "personal@example.test",
+			accountId: "account-personal",
+		};
+		const work: UsageAccountIdentity = {
+			provider: "anthropic",
+			type: "oauth",
+			email: "work@example.test",
+			accountId: "account-work",
+			orgId: "org-work",
+		};
+		const personalReport = {
+			...makeReport("anthropic", personal.email!, []),
+			metadata: { email: personal.email, accountId: personal.accountId },
+		};
+		const workReport = {
+			...makeReport("anthropic", work.email!, []),
+			metadata: { email: work.email, accountId: work.accountId, orgId: "org-work" },
+		};
+		expect(collectUnreportedAccounts([personalReport, workReport], [personal, work])).toEqual([]);
+		// The org-less account still surfaces as unreported when only the
+		// org-attributed sibling report exists.
+		expect(collectUnreportedAccounts([workReport], [personal, work])).toEqual([personal]);
+	});
 
 	it("gates same-org coverage on the member's own identity", () => {
 		const org = "org-team";
