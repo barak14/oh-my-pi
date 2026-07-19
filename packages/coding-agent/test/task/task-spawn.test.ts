@@ -443,3 +443,50 @@ describe("task spawn routing", () => {
 		await Promise.all(jobs.map(job => job.promise));
 	});
 });
+
+describe("task spawn model override", () => {
+	beforeEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+	});
+
+	// Contract: a per-item `model` reaches the executor as the resolved
+	// modelOverride — plain patterns pass through, role aliases expand to the
+	// configured role chain, and one item's override never leaks into a sibling.
+	it("routes a per-item `model` to the executor, expanding role aliases", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [taskAgent],
+			projectAgentsDir: null,
+		});
+		const overridesByAssignment = new Map<string, string | string[] | undefined>();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			overridesByAssignment.set(options.assignment ?? "?", options.modelOverride);
+			return makeResult(options.id ?? "?");
+		});
+		const session = createSession({
+			settings: { "task.batch": true, modelRoles: { smol: "acme/tiny-9" } },
+		});
+		const tool = await TaskTool.create(session);
+		await tool.execute("tool-call", {
+			context: "Shared background for the batch.",
+			tasks: [
+				{ name: "PlainOverride", task: "Do the plain thing.", model: "acme/widget-1" },
+				{ name: "RoleOverride", task: "Do the role thing.", model: "@smol" },
+				{ name: "NoOverride", task: "Do the default thing." },
+			],
+		} satisfies TaskParams);
+
+		expect(overridesByAssignment.size).toBe(3);
+		expect(overridesByAssignment.get("Do the plain thing.")).toEqual(["acme/widget-1"]);
+		expect(overridesByAssignment.get("Do the role thing.")).toEqual(["acme/tiny-9"]);
+		// Sibling overrides must not leak into the unadorned item.
+		expect(overridesByAssignment.get("Do the default thing.")).not.toEqual(["acme/widget-1"]);
+		expect(overridesByAssignment.get("Do the default thing.")).not.toEqual(["acme/tiny-9"]);
+	});
+});

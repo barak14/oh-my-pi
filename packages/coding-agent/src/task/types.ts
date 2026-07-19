@@ -117,6 +117,7 @@ export const taskItemSchema = type({
 	task: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
+	"model?": "string",
 	"+": "delete",
 });
 const taskItemSchemaIsolated = type({
@@ -125,6 +126,7 @@ const taskItemSchemaIsolated = type({
 	task: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
+	"model?": "string",
 	"isolated?": "boolean",
 	"+": "delete",
 });
@@ -143,6 +145,8 @@ export interface TaskItem {
 	outputSchema?: unknown;
 	/** Validation behavior for a caller-provided or inherited output schema. */
 	schemaMode?: "permissive" | "strict";
+	/** Per-spawn model override: a model pattern or role alias (e.g. "@smol"); omitted inherits the agent's binding. */
+	model?: string;
 	/** Run this spawn in an isolated worktree (batch form; flat form carries it top-level). */
 	isolated?: boolean;
 }
@@ -153,6 +157,7 @@ export const taskSchema = type({
 	task: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
+	"model?": "string",
 	"isolated?": "boolean",
 	"+": "delete",
 });
@@ -162,6 +167,7 @@ const taskSchemaNoIsolation = type({
 	task: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
+	"model?": "string",
 	"+": "delete",
 });
 const taskSchemaBatch = type({
@@ -209,6 +215,7 @@ function createTaskSchema(options: {
 				...effortField,
 				"outputSchema?": outputSchemaInputSchema,
 				"schemaMode?": '"permissive" | "strict"',
+				"model?": "string",
 				"isolated?": "boolean",
 				"+": "delete",
 			});
@@ -225,6 +232,7 @@ function createTaskSchema(options: {
 			...effortField,
 			"outputSchema?": outputSchemaInputSchema,
 			"schemaMode?": '"permissive" | "strict"',
+			"model?": "string",
 			"+": "delete",
 		});
 		return type.raw({
@@ -241,6 +249,7 @@ function createTaskSchema(options: {
 			...effortField,
 			"outputSchema?": outputSchemaInputSchema,
 			"schemaMode?": '"permissive" | "strict"',
+			"model?": "string",
 			"isolated?": "boolean",
 			"+": "delete",
 		});
@@ -252,6 +261,7 @@ function createTaskSchema(options: {
 		...effortField,
 		"outputSchema?": outputSchemaInputSchema,
 		"schemaMode?": '"permissive" | "strict"',
+		"model?": "string",
 		"+": "delete",
 	});
 }
@@ -296,6 +306,8 @@ export interface TaskParams {
 	outputSchema?: unknown;
 	/** Validation behavior for a caller-provided or inherited output schema. */
 	schemaMode?: "permissive" | "strict";
+	/** Per-spawn model override: a model pattern or role alias (e.g. "@smol"). */
+	model?: string;
 	/** Batch form (`task.batch`): one subagent per item. */
 	tasks?: TaskItem[];
 	/** Batch form: shared background prepended to every assignment; required by the batch schema. */
