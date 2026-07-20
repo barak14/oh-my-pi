@@ -2,6 +2,7 @@ import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { ensureFileOpen, getOrCreateClient, sendRequest } from "./client";
 import { getServersForFile, loadConfig } from "./config";
+import { findGraphHintTarget, formatGraphHint } from "./graph/hints";
 import {
 	type ExhaustivenessKind,
 	exhaustiveAll,
@@ -373,7 +374,7 @@ async function sendHierarchyRequest(
 	return sendRequest(client, method, params, effectiveSignal);
 }
 
-function completedResult(
+async function completedResult(
 	symbol: string,
 	direction: CallHierarchyDirection,
 	depth: number,
@@ -381,7 +382,7 @@ function completedResult(
 	callers: CallHierarchyNode[],
 	state: WalkState,
 	emptyReferencesArePartial: boolean,
-): CallHierarchyResult {
+): Promise<CallHierarchyResult> {
 	const truncated = state.totalSites > state.totalNodes;
 	let exhaustiveness: ExhaustivenessKind;
 	let provenance: Provenance;
@@ -409,8 +410,26 @@ function completedResult(
 		provenance,
 		exhaustiveness,
 		error,
-		next_step: callers.length > 0 ? `lsp inspect(symbol: '${escapeSingleQuotes(symbol)}')` : undefined,
+		next_step: await nextStepHint(symbol, callers, truncated, state.cwd),
 	};
+}
+
+/**
+ * Cap-hit walks point at `lsp graph` for a compressed call neighborhood
+ * (gated on graph presence / freshness / exact-label node match); every
+ * other non-empty result keeps the inspect pivot.
+ */
+async function nextStepHint(
+	symbol: string,
+	callers: CallHierarchyNode[],
+	truncated: boolean,
+	cwd: string,
+): Promise<string | undefined> {
+	if (callers.length === 0) return undefined;
+	if (truncated && (await findGraphHintTarget(cwd, symbol))) {
+		return formatGraphHint(symbol, "call");
+	}
+	return `lsp inspect(symbol: '${escapeSingleQuotes(symbol)}')`;
 }
 
 function emptyResult(

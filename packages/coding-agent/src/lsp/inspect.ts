@@ -13,6 +13,7 @@
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { ensureFileOpen, getOrCreateClient, sendRequest, waitForProjectLoaded } from "./client";
 import { getServersForFile, loadConfig } from "./config";
+import { findGraphHintTarget, formatGraphHint } from "./graph/hints";
 import {
 	type JniImplementationsContext,
 	type JniImplementationsInput,
@@ -283,8 +284,14 @@ export async function runInspect(options: InspectOptions): Promise<InspectResult
 		exhaustiveness = exhaustiveAll();
 	}
 
-	const nextStep =
-		implLocs.length > 0 || refs.length > 5 ? `lsp call_hierarchy(symbol: '${name}', direction: 'in')` : undefined;
+	// Rationale/doc edges are the graph's unique value (invisible to LSP) —
+	// they displace the default call_hierarchy pivot when present.
+	const graphTarget = await findGraphHintTarget(cwd, name);
+	const nextStep = graphTarget?.hasRationaleEdges
+		? formatGraphHint(name, "rationale")
+		: implLocs.length > 0 || refs.length > 5
+			? `lsp call_hierarchy(symbol: '${name}', direction: 'in')`
+			: undefined;
 
 	// ── 10. Assemble result ─────────────────────────────────────────────────
 	return {

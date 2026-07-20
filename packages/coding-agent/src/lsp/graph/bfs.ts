@@ -17,6 +17,9 @@ import type { GraphEdge, GraphHyperedge, GraphIndex, GraphNode } from "./reader"
 /** Hard cap on traversal depth. */
 export const MAX_DEPTH = 5;
 
+/** Concrete relations behind the `rationale` kind alias — shared with graph hints. */
+export const RATIONALE_RELATIONS: readonly string[] = ["rationale_for", "cites"];
+
 const KIND_ALIASES: Readonly<Record<string, readonly string[]>> = {
 	call: ["calls"],
 	calls: ["calls"],
@@ -29,7 +32,7 @@ const KIND_ALIASES: Readonly<Record<string, readonly string[]>> = {
 	use: ["uses", "references"],
 	uses: ["uses", "references"],
 	semantic: ["semantically_similar_to", "conceptually_related_to", "shares_data_with"],
-	rationale: ["rationale_for", "cites"],
+	rationale: RATIONALE_RELATIONS,
 };
 
 export interface BfsOptions {
