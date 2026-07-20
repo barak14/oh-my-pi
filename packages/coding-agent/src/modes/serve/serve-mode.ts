@@ -12,6 +12,7 @@ import type { ServeSessionFactory } from "../../main";
 import { handleApi } from "./http";
 import { LiveSessionRegistry, type WsData } from "./live-sessions";
 import { ensureClientBuild, handleStatic } from "./static-assets";
+import { closeWorkspaceSocket, handleWorkspaceMessage, openWorkspaceSocket } from "./workspace/ws";
 
 export interface ServeOptions {
 	port: number;
@@ -29,6 +30,7 @@ export interface ServeServerHandle {
 }
 
 const LIVE_WS_ROUTE = /^\/api\/live\/([^/]+)\/ws$/;
+const WORKSPACE_WS_ROUTE = "/api/workspace/ws";
 
 /** Reclaim a live session after this long with no subscribers (and not mid-turn). */
 const LIVE_SESSION_IDLE_MS = 30 * 60_000;
@@ -80,13 +82,20 @@ export async function startServeServer(
 				return Response.json({ error: "unauthorized" }, { status: 401 });
 			}
 
+			if (url.pathname === WORKSPACE_WS_ROUTE) {
+				if (srv.upgrade(req, { data: { kind: "workspace" } })) {
+					return undefined;
+				}
+				return Response.json({ error: "websocket upgrade required" }, { status: 400 });
+			}
+
 			const wsMatch = LIVE_WS_ROUTE.exec(url.pathname);
 			if (wsMatch) {
 				const liveId = decodeURIComponent(wsMatch[1]);
 				if (!registry.has(liveId)) {
 					return Response.json({ error: "unknown live session" }, { status: 404 });
 				}
-				if (srv.upgrade(req, { data: { liveId } })) {
+				if (srv.upgrade(req, { data: { kind: "live", liveId } })) {
 					return undefined;
 				}
 				return Response.json({ error: "websocket upgrade required" }, { status: 400 });
@@ -100,6 +109,10 @@ export async function startServeServer(
 		},
 		websocket: {
 			open(ws) {
+				if (ws.data.kind === "workspace") {
+					openWorkspaceSocket(ws);
+					return;
+				}
 				if (!registry.addSocket(ws.data.liveId, ws)) {
 					ws.close(1011, "unknown live session");
 					return;
@@ -107,9 +120,18 @@ export async function startServeServer(
 				ws.send(JSON.stringify({ type: "ready" }));
 			},
 			message(ws, raw) {
-				registry.handleSocketMessage(ws, typeof raw === "string" ? raw : Buffer.from(raw));
+				const message = typeof raw === "string" ? raw : Buffer.from(raw);
+				if (ws.data.kind === "workspace") {
+					handleWorkspaceMessage(ws, message);
+					return;
+				}
+				registry.handleSocketMessage(ws, message);
 			},
 			close(ws) {
+				if (ws.data.kind === "workspace") {
+					closeWorkspaceSocket(ws);
+					return;
+				}
 				// Sockets are subscribers, not owners: the session keeps running.
 				registry.removeSocket(ws.data.liveId, ws);
 			},
@@ -147,7 +169,10 @@ export async function runServeMode(createSession: ServeSessionFactory, options: 
 		process.exit(1);
 	}
 
-	const tokenSuffix = options.token ? `/?token=${options.token}` : "/";
+	// The clickable token URL is for humans at a terminal. Under a supervisor
+	// (desktop shell piping stdout to a log file) the token must not land in
+	// logs — the supervisor already holds it.
+	const tokenSuffix = options.token ? (process.stdout.isTTY ? `/?token=${options.token}` : "/?token=<redacted>") : "/";
 	process.stdout.write(`Web UI: http://${options.host}:${handle.port}${tokenSuffix}\n`);
 	if (options.host !== "127.0.0.1" && options.host !== "localhost" && options.host !== "::1") {
 		process.stderr.write(

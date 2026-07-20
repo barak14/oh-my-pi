@@ -238,7 +238,11 @@ describe("serve mode", () => {
 		expect(parseError.error).toBe("invalid JSON");
 
 		const listed = asRecord(await (await api("/api/live")).json(), "live list");
-		expect(asArray(listed.sessions, "sessions").some(entry => asRecord(entry, "entry").id === liveId)).toBe(true);
+		const liveEntry = asArray(listed.sessions, "sessions")
+			.map(entry => asRecord(entry, "entry"))
+			.find(entry => entry.id === liveId);
+		expect(liveEntry).toBeDefined();
+		expect(liveEntry?.streaming).toBe(false);
 
 		// DELETE disposes the session, closes every subscriber socket, and deregisters.
 		const deleted = await api(`/api/live/${encodeURIComponent(liveId)}`, { method: "DELETE" });

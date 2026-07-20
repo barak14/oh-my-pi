@@ -1,0 +1,221 @@
+/**
+ * Native filesystem host capability (Electron main / Node).
+ *
+ * Directory listing, the flat fuzzy-open index, and ranked fuzzy search run
+ * through the `@oh-my-pi/pi-natives` Rust walker (ripgrep's `ignore` engine):
+ * gitignore-aware, `.git`/`node_modules`/build outputs always skipped, and the
+ * fuzzy walk is cached (invalidated on writes and watch events). File read/write
+ * stay on `node:fs` for byte-exact control and the mtime write precondition.
+ * Every path is routed through {@link resolveInside} so a client can never read
+ * or write outside its workspace root. This is the local implementation of the
+ * `fs` host capability; a future remote workspace swaps a sidecar-backed impl
+ * behind the same shapes.
+ */
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import {
+	FileType,
+	type FuzzyFindMatch,
+	fuzzyFind,
+	type GlobMatch,
+	invalidateFsScanCache,
+	listWorkspace,
+} from "@oh-my-pi/pi-natives";
+import { imageMimeForPath } from "./media";
+import { resolveInside } from "./paths";
+
+/** Truncation guard: files larger than this are returned partial. */
+export const MAX_READ_BYTES = 2_000_000;
+
+/** Truncation guard for inline media preview: images larger than this are refused. */
+const MAX_MEDIA_BYTES = 25_000_000;
+
+/** Effective-unlimited depth for the flat fuzzy-open index scan. */
+const INDEX_MAX_DEPTH = 64;
+
+/** Default cap on fuzzy-open matches returned to the palette. */
+const FUZZY_MAX_RESULTS = 100;
+
+type FsEntryKind = "file" | "dir" | "symlink" | "other";
+
+/** One entry in a single directory level. */
+export interface FsEntry {
+	name: string;
+	kind: FsEntryKind;
+	/** Bytes, for regular files only. */
+	size?: number;
+	/** Modification time, epoch ms. */
+	mtime?: number;
+}
+
+/** File content plus the mtime callers echo back as a write precondition. */
+export interface FsFile {
+	content: string;
+	/** Modification time, epoch ms — pass back as `ifMtime` on save. */
+	mtime: number;
+	/** True when the file exceeded {@link MAX_READ_BYTES} and was cut. */
+	truncated: boolean;
+}
+
+/** Result of a successful {@link write}. */
+export interface WriteResult {
+	/** New modification time, epoch ms. */
+	mtime: number;
+}
+
+/** An image file returned as a data URL for inline preview. */
+export interface MediaFile {
+	/** `data:<mime>;base64,…` URL; empty when {@link MediaFile.tooLarge}. */
+	dataUrl: string;
+	mime: string;
+	/** File size in bytes. */
+	size: number;
+	/** True when the file exceeded {@link MAX_MEDIA_BYTES} and was not read. */
+	tooLarge: boolean;
+}
+
+/** One ranked fuzzy-open match. */
+export interface FuzzyMatch {
+	/** Forward-slashed path relative to the workspace root. */
+	path: string;
+	isDirectory: boolean;
+	/** Match quality; higher is better. */
+	score: number;
+}
+
+/** Thrown by {@link write} when the on-disk mtime no longer matches `ifMtime`. */
+export class MtimeConflictError extends Error {
+	constructor(readonly currentMtime: number) {
+		super("file changed on disk since last read");
+		this.name = "MtimeConflictError";
+	}
+}
+
+/** Map the native {@link FileType} enum onto the renderer-facing entry kind. */
+function fileTypeToKind(fileType: FileType): FsEntryKind {
+	switch (fileType) {
+		case FileType.File:
+			return "file";
+		case FileType.Dir:
+			return "dir";
+		case FileType.Symlink:
+			return "symlink";
+		default:
+			return "other";
+	}
+}
+
+/**
+ * One directory level, directories first then files, each alphabetical. Backed
+ * by the native workspace scan: gitignore-aware, with `.git`/`node_modules` and
+ * build outputs (`dist`/`build`/`.next`) never listed. Dotfiles listed when `showHidden`.
+ */
+export async function list(root: string, relative: string, showHidden = true): Promise<FsEntry[]> {
+	const dir = resolveInside(root, relative || ".");
+	const { entries } = await listWorkspace({ path: dir, maxDepth: 1, hidden: showHidden, gitignore: true });
+	const mapped = entries.map(
+		(entry: GlobMatch): FsEntry => ({
+			name: entry.path.split("/").at(-1) ?? entry.path,
+			kind: fileTypeToKind(entry.fileType),
+			size: entry.fileType === FileType.File ? entry.size : undefined,
+			mtime: entry.mtime,
+		}),
+	);
+	mapped.sort((a, b) => {
+		if (a.kind !== b.kind) {
+			if (a.kind === "dir") return -1;
+			if (b.kind === "dir") return 1;
+		}
+		return a.name.localeCompare(b.name);
+	});
+	return mapped;
+}
+
+/** Read a file as UTF-8, capped at {@link MAX_READ_BYTES}, with its mtime. */
+export async function read(root: string, relative: string): Promise<FsFile> {
+	const file = resolveInside(root, relative);
+	const stat = await fs.stat(file);
+	const truncated = stat.size > MAX_READ_BYTES;
+	const length = Math.min(stat.size, MAX_READ_BYTES);
+	const handle = await fs.open(file, "r");
+	try {
+		const buffer = Buffer.alloc(length);
+		if (length > 0) await handle.read(buffer, 0, length, 0);
+		return { content: buffer.toString("utf8"), mtime: stat.mtimeMs, truncated };
+	} finally {
+		await handle.close();
+	}
+}
+
+/** Read an image as a base64 data URL for inline preview, capped at {@link MAX_MEDIA_BYTES}. */
+export async function readMedia(root: string, relative: string): Promise<MediaFile> {
+	const file = resolveInside(root, relative);
+	const mime = imageMimeForPath(relative) ?? "application/octet-stream";
+	const stat = await fs.stat(file);
+	if (stat.size > MAX_MEDIA_BYTES) return { dataUrl: "", mime, size: stat.size, tooLarge: true };
+	const bytes = await fs.readFile(file);
+	return { dataUrl: `data:${mime};base64,${bytes.toString("base64")}`, mime, size: stat.size, tooLarge: false };
+}
+
+/**
+ * Write a file. When `ifMtime` is provided and the on-disk mtime differs, throw
+ * {@link MtimeConflictError} instead of clobbering (last-writer-wins with a
+ * stale-mtime guard). Parent directories are created as needed. Invalidates the
+ * shared native scan cache so the fuzzy index reflects the write immediately.
+ */
+export async function write(root: string, relative: string, content: string, ifMtime?: number): Promise<WriteResult> {
+	const file = resolveInside(root, relative);
+	if (ifMtime !== undefined) {
+		const stat = await fs.stat(file).catch(() => null);
+		if (stat && Math.floor(stat.mtimeMs) !== Math.floor(ifMtime)) {
+			throw new MtimeConflictError(stat.mtimeMs);
+		}
+	}
+	await fs.mkdir(path.dirname(file), { recursive: true });
+	await fs.writeFile(file, content, "utf8");
+	invalidateFsScanCache(file);
+	const stat = await fs.stat(file);
+	return { mtime: stat.mtimeMs };
+}
+
+/**
+ * Flat, forward-slashed relative file list for fuzzy open. A gitignore-aware
+ * native workspace scan; `.git`/`node_modules` and build outputs are excluded.
+ */
+export async function index(root: string): Promise<string[]> {
+	const scanRoot = path.resolve(root);
+	const { entries } = await listWorkspace({
+		path: scanRoot,
+		maxDepth: INDEX_MAX_DEPTH,
+		hidden: true,
+		gitignore: true,
+	});
+	return entries
+		.filter((entry: GlobMatch) => entry.fileType === FileType.File)
+		.map((entry: GlobMatch) => entry.path)
+		.sort();
+}
+
+/**
+ * Ranked fuzzy file-path search for the command palette and `@`-mentions. The
+ * native matcher walks and scores in one pass; the walk is cached (invalidated
+ * on writes and watch events) so interactive typing reuses it.
+ */
+export async function fuzzy(root: string, query: string, maxResults = FUZZY_MAX_RESULTS): Promise<FuzzyMatch[]> {
+	const scanRoot = path.resolve(root);
+	const { matches } = await fuzzyFind({
+		query,
+		path: scanRoot,
+		hidden: true,
+		gitignore: true,
+		cache: true,
+		maxResults,
+	});
+	return matches.map(
+		(match: FuzzyFindMatch): FuzzyMatch => ({
+			path: match.path,
+			isDirectory: match.isDirectory,
+			score: match.score,
+		}),
+	);
+}

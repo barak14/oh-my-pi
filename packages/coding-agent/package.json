@@ -62,6 +62,7 @@
     "@oh-my-pi/pi-utils": "catalog:",
     "@oh-my-pi/pi-wire": "catalog:",
     "@oh-my-pi/snapcompact": "catalog:",
+    "@omp-desktop/protocol": "file:../../../omp-desktop/packages/protocol",
     "@opentelemetry/api": "catalog:",
     "@opentelemetry/api-logs": "catalog:",
     "@opentelemetry/context-async-hooks": "catalog:",
@@ -73,6 +74,7 @@
     "@opentelemetry/sdk-metrics": "catalog:",
     "@opentelemetry/sdk-trace-base": "catalog:",
     "@opentelemetry/sdk-trace-node": "catalog:",
+    "@parcel/watcher": "2.5.1",
     "puppeteer-core": "catalog:",
     "typescript": "catalog:"
   },

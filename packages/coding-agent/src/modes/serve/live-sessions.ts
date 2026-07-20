@@ -13,14 +13,13 @@ import type { AgentSession } from "../../session/agent-session";
 import { createRpcSessionHost, type RpcSessionHost } from "../rpc/rpc-mode";
 
 /** Per-socket data attached at upgrade time. */
-export interface WsData {
-	liveId: string;
-}
+export type WsData = { kind: "live"; liveId: string } | { kind: "workspace" };
 
 export interface LiveSessionInfo {
 	id: string;
 	cwd: string;
 	sessionPath: string;
+	streaming: boolean;
 }
 
 interface LiveSession {
@@ -50,6 +49,7 @@ export class LiveSessionRegistry {
 			id: live.id,
 			cwd: live.cwd,
 			sessionPath: live.session.sessionFile ?? "",
+			streaming: live.session.isStreaming,
 		}));
 	}
 
@@ -93,7 +93,7 @@ export class LiveSessionRegistry {
 			},
 		});
 		this.#sessions.set(id, { id, cwd, session, host, sockets, idleSince: Date.now() });
-		return { id, cwd, sessionPath: session.sessionFile ?? "" };
+		return { id, cwd, sessionPath: session.sessionFile ?? "", streaming: session.isStreaming };
 	}
 
 	/** Dispose a live session and disconnect its subscribers. */
@@ -117,6 +117,7 @@ export class LiveSessionRegistry {
 
 	/** Attach a subscriber socket; false when the live session is unknown. */
 	addSocket(id: string, ws: ServerWebSocket<WsData>): boolean {
+		if (ws.data.kind !== "live") return false;
 		const live = this.#sessions.get(id);
 		if (!live) return false;
 		live.sockets.add(ws);
@@ -125,6 +126,7 @@ export class LiveSessionRegistry {
 	}
 
 	removeSocket(id: string, ws: ServerWebSocket<WsData>): void {
+		if (ws.data.kind !== "live") return;
 		const live = this.#sessions.get(id);
 		if (!live) return;
 		live.sockets.delete(ws);
@@ -150,6 +152,7 @@ export class LiveSessionRegistry {
 
 	/** Route one inbound WebSocket frame to the session's RPC host. */
 	handleSocketMessage(ws: ServerWebSocket<WsData>, raw: string | Buffer): void {
+		if (ws.data.kind !== "live") return;
 		const live = this.#sessions.get(ws.data.liveId);
 		if (!live) {
 			ws.close(1011, "unknown live session");

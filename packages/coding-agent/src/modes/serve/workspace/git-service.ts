@@ -1,0 +1,521 @@
+/**
+ * Native git host capability (Electron main / Node).
+ *
+ * Shells out to `git` directly (no sidecar endpoint), mirroring the repo's
+ * "server shells out to git" convention. Two diff scopes match the Review pane:
+ * `worktree` (uncommitted vs HEAD) and `branch` (working tree vs merge-base with
+ * the default branch).
+ */
+import { execFile } from "node:child_process";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { promisify } from "node:util";
+import { imageMimeForPath } from "./media";
+
+const execFileAsync = promisify(execFile);
+
+/** Max bytes captured from a single git invocation (large diffs). */
+const MAX_GIT_BUFFER = 128 * 1024 * 1024;
+/** Network git operations may legitimately take several minutes. */
+const NETWORK_TIMEOUT_MS = 5 * 60 * 1000;
+
+export type GitDiffMode = "worktree" | "branch";
+
+/** One porcelain status entry: `index`/`worktree` are the two status columns. */
+interface GitStatusEntry {
+	path: string;
+	index: string;
+	worktree: string;
+}
+
+/** Working-tree status: current branch plus changed paths. */
+export interface GitStatus {
+	/** Whether `cwd` is inside a git work tree at all. */
+	isRepo: boolean;
+	branch: string | null;
+	entries: GitStatusEntry[];
+}
+
+/** Per-file add/delete counts for the changed-file list. */
+export interface DiffFile {
+	path: string;
+	additions: number;
+	deletions: number;
+}
+
+async function git(cwd: string, args: string[], timeout?: number): Promise<string> {
+	try {
+		const { stdout } = await execFileAsync("git", args, { cwd, maxBuffer: MAX_GIT_BUFFER, timeout });
+		return stdout;
+	} catch (error) {
+		if (error && typeof error === "object" && "stderr" in error) {
+			const stderr = error.stderr;
+			const message = typeof stderr === "string" ? stderr : Buffer.isBuffer(stderr) ? stderr.toString() : null;
+			if (message) throw new Error(message);
+		}
+		throw error;
+	}
+}
+
+/** Capture a git invocation's raw bytes (for binary blobs); null on failure. */
+async function gitBuffer(cwd: string, args: string[]): Promise<Buffer | null> {
+	try {
+		const { stdout } = await execFileAsync("git", args, { cwd, maxBuffer: MAX_GIT_BUFFER, encoding: "buffer" });
+		return Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
+	} catch {
+		return null;
+	}
+}
+
+async function tryGit(cwd: string, args: string[]): Promise<string> {
+	try {
+		return await git(cwd, args);
+	} catch {
+		return "";
+	}
+}
+
+/** Parse NUL-delimited `--numstat -z` records without path quoting. */
+function parseNumStat(raw: string): DiffFile[] {
+	const files: DiffFile[] = [];
+	for (const record of raw.split("\0")) {
+		if (!record) continue;
+		const firstTab = record.indexOf("\t");
+		const secondTab = record.indexOf("\t", firstTab + 1);
+		if (firstTab === -1 || secondTab === -1) continue;
+		const added = record.slice(0, firstTab);
+		const deleted = record.slice(firstTab + 1, secondTab);
+		files.push({
+			// `-` marks a binary file in numstat output.
+			additions: added === "-" ? 0 : Number.parseInt(added, 10) || 0,
+			deletions: deleted === "-" ? 0 : Number.parseInt(deleted, 10) || 0,
+			path: record.slice(secondTab + 1),
+		});
+	}
+	return files;
+}
+
+/** Default branch from remote HEAD refs; falls back to `main`. */
+export async function defaultBranch(cwd: string): Promise<string> {
+	for (const ref of ["origin/HEAD", "upstream/HEAD"]) {
+		const resolved = (await tryGit(cwd, ["rev-parse", "--abbrev-ref", ref])).trim();
+		if (resolved && resolved !== ref) return resolved;
+	}
+	return "main";
+}
+
+/** Merge-base of HEAD and the default branch; falls back to the branch ref. */
+async function mergeBase(cwd: string): Promise<string> {
+	const branch = await defaultBranch(cwd);
+	const base = (await tryGit(cwd, ["merge-base", "HEAD", branch])).trim();
+	return base || branch;
+}
+
+/**
+ * `git status --porcelain` plus the current branch name. Returns
+ * `{ isRepo: false }` when `cwd` is not inside a git work tree, rather than
+ * letting `git` reject with a fatal "not a repository" error.
+ */
+export async function status(cwd: string): Promise<GitStatus> {
+	const inside = (await tryGit(cwd, ["rev-parse", "--is-inside-work-tree"])).trim();
+	if (inside !== "true") return { isRepo: false, branch: null, entries: [] };
+	const [branchRaw, statusRaw] = await Promise.all([
+		tryGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]),
+		tryGit(cwd, ["status", "--porcelain=v1", "--untracked-files=all", "--no-renames", "-z"]),
+	]);
+	const branch = branchRaw.trim() || null;
+	const entries: GitStatusEntry[] = [];
+	// `-z` NUL-separates records and disables path quoting, so filenames with
+	// spaces/quotes/non-ASCII parse cleanly; `--no-renames` keeps every record a
+	// single `XY <path>` field (a rename surfaces as delete + add).
+	for (const record of statusRaw.split("\0")) {
+		if (record.length < 4) continue;
+		entries.push({ index: record[0], worktree: record[1], path: record.slice(3) });
+	}
+	return { isRepo: true, branch, entries };
+}
+
+/**
+ * Unified diff text for one scope, optionally scoped to a single path.
+ *
+ * `ref` is HEAD for `worktree` (uncommitted vs HEAD) and the merge-base for
+ * `branch` (working tree vs the default branch's fork point).
+ */
+export async function diff(cwd: string, mode: GitDiffMode, filePath?: string): Promise<string> {
+	const ref = mode === "branch" ? await mergeBase(cwd) : "HEAD";
+	// `--no-ext-diff` ignores any user-configured external difftool, which could
+	// otherwise rewrite or hang the machine-read output.
+	const args = ["diff", "--no-ext-diff", ref];
+	if (filePath) args.push("--", filePath);
+	return git(cwd, args);
+}
+
+/** Per-file add/delete counts for one scope (`git diff --numstat`). */
+export async function diffStat(cwd: string, mode: GitDiffMode): Promise<DiffFile[]> {
+	const ref = mode === "branch" ? await mergeBase(cwd) : "HEAD";
+	const out = await git(cwd, ["diff", "--no-ext-diff", "--no-renames", "--numstat", "-z", ref]);
+	return parseNumStat(out);
+}
+
+/** Both sides of a file's diff for the Monaco diff view. */
+export interface FileVersions {
+	/** Content at the diff base (HEAD or merge-base); empty when the file is new. */
+	original: string;
+	/** Current working-tree content; empty when the file was deleted. */
+	modified: string;
+	/**
+	 * Present for image files: base64 data URLs for each side (null when that
+	 * side is missing). The renderer shows an image diff instead of Monaco.
+	 */
+	image?: { original: string | null; modified: string | null; mime: string };
+}
+
+/** One commit returned by the topologically ordered graph log. */
+export interface GitLogCommit {
+	hash: string;
+	parents: string[];
+	author: string;
+	email: string;
+	/** Commit author date as Unix epoch milliseconds. */
+	date: number;
+	subject: string;
+}
+
+/** A branch, remote-tracking branch, or tag decorating a commit. */
+export interface GitRef {
+	name: string;
+	kind: "branch" | "remote" | "tag";
+	hash: string;
+}
+
+/** Filters and pagination for the native commit graph log. */
+export interface GitLogOptions {
+	maxCount: number;
+	skip?: number;
+	/** Explicit revisions to traverse; omitted preserves Git's HEAD default. */
+	refs?: string[];
+	/** Literal author names. Multiple values are ORed by Git. */
+	authors?: string[];
+	simplifyByDecoration?: boolean;
+	/** Include remote-tracking tips in addition to HEAD when refs are omitted. */
+	includeRemotes?: boolean;
+}
+
+/** Parse the byte-safe record format emitted by {@link log}. */
+export function parseLogRecords(raw: string): GitLogCommit[] {
+	const commits: GitLogCommit[] = [];
+	for (const record of raw.split("\0")) {
+		if (!record) continue;
+		const fields = record.split("\x1f");
+		if (fields.length !== 6) continue;
+		const [hash, parentList, author, email, epochSeconds, subject] = fields;
+		const seconds = Number.parseInt(epochSeconds, 10);
+		if (!hash || !Number.isFinite(seconds)) continue;
+		commits.push({
+			hash,
+			parents: parentList ? parentList.split(" ").filter(Boolean) : [],
+			author,
+			email,
+			date: seconds * 1000,
+			subject,
+		});
+	}
+	return commits;
+}
+
+function escapeGitRegexLiteral(value: string): string {
+	return value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+}
+
+/** Read one page of commits in stable topological order for the graph view. */
+export async function log(cwd: string, options: GitLogOptions): Promise<GitLogCommit[]> {
+	const args = [
+		"log",
+		"--topo-order",
+		"--no-color",
+		"-z",
+		"--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s",
+		`--max-count=${options.maxCount}`,
+	];
+	if (options.skip) args.push(`--skip=${options.skip}`);
+	for (const author of options.authors ?? []) args.push(`--author=${escapeGitRegexLiteral(author)}`);
+	if (options.simplifyByDecoration) args.push("--simplify-by-decoration");
+	if (options.refs !== undefined) {
+		args.push(...options.refs);
+	} else if (options.includeRemotes) {
+		// Naming HEAD explicitly preserves the no-filter traversal while adding
+		// remote tips; a revision option otherwise replaces Git's implicit HEAD.
+		args.push("HEAD", "--remotes");
+	}
+	return parseLogRecords(await git(cwd, args));
+}
+
+/** Read graph decorations and the checked-out HEAD in three parallel git calls. */
+export async function refs(cwd: string): Promise<{ refs: GitRef[]; head: string | null; headBranch: string | null }> {
+	// `for-each-ref` uses `%xx` (not pretty-format's `%xXX`) for control-byte
+	// escapes. Ref names cannot contain newlines, so one formatted line is one
+	// unambiguous record.
+	const [rawRefs, rawHead, rawHeadBranch] = await Promise.all([
+		git(cwd, ["for-each-ref", "--format=%(objectname)%1f%(refname)%1f%(objecttype)"]),
+		tryGit(cwd, ["rev-parse", "--verify", "HEAD"]),
+		tryGit(cwd, ["symbolic-ref", "--short", "-q", "HEAD"]),
+	]);
+	const parsed: GitRef[] = [];
+	for (const record of rawRefs.split("\n")) {
+		if (!record) continue;
+		const [hash, fullName, objectType] = record.split("\x1f");
+		if (!hash || !fullName || !objectType) continue;
+		if (fullName.startsWith("refs/heads/")) {
+			parsed.push({ hash, kind: "branch", name: fullName.slice("refs/heads/".length) });
+		} else if (fullName.startsWith("refs/remotes/")) {
+			if (fullName.endsWith("/HEAD")) continue;
+			parsed.push({ hash, kind: "remote", name: fullName.slice("refs/remotes/".length) });
+		} else if (fullName.startsWith("refs/tags/")) {
+			parsed.push({ hash, kind: "tag", name: fullName.slice("refs/tags/".length) });
+		}
+	}
+	return {
+		refs: parsed,
+		head: rawHead.trim() || null,
+		headBranch: rawHeadBranch.trim() || null,
+	};
+}
+
+/** Per-file statistics for the change introduced by one commit. */
+export async function commitFiles(cwd: string, sha: string): Promise<DiffFile[]> {
+	const raw = await git(cwd, [
+		"diff-tree",
+		"--root",
+		"--no-commit-id",
+		"--no-ext-diff",
+		"--no-renames",
+		"--numstat",
+		"-z",
+		"-r",
+		sha,
+	]);
+	return parseNumStat(raw);
+}
+
+/** Both repository versions of a path at a commit and its first parent. */
+export async function commitFileVersions(cwd: string, sha: string, relPath: string): Promise<FileVersions> {
+	const mime = imageMimeForPath(relPath);
+	if (mime) {
+		const [originalBytes, modifiedBytes] = await Promise.all([
+			gitBuffer(cwd, ["show", `${sha}^:${relPath}`]),
+			gitBuffer(cwd, ["show", `${sha}:${relPath}`]),
+		]);
+		const toUrl = (bytes: Buffer | null): string | null =>
+			bytes && bytes.length > 0 ? `data:${mime};base64,${bytes.toString("base64")}` : null;
+		return {
+			original: "",
+			modified: "",
+			image: { original: toUrl(originalBytes), modified: toUrl(modifiedBytes), mime },
+		};
+	}
+	const [original, modified] = await Promise.all([
+		tryGit(cwd, ["show", `${sha}^:${relPath}`]),
+		tryGit(cwd, ["show", `${sha}:${relPath}`]),
+	]);
+	return { original, modified };
+}
+
+/** Check out one commit directly, leaving HEAD detached. */
+export async function checkoutCommit(cwd: string, sha: string): Promise<void> {
+	await git(cwd, ["checkout", sha]);
+}
+
+/** Check out an existing local branch. */
+export async function checkoutBranch(cwd: string, name: string): Promise<void> {
+	await git(cwd, ["checkout", name]);
+}
+
+/** Create a local branch that tracks its remote-tracking counterpart. */
+export async function checkoutRemoteBranch(cwd: string, remoteName: string, branchName: string): Promise<void> {
+	await git(cwd, ["checkout", "-b", branchName, "--track", `${remoteName}/${branchName}`]);
+}
+
+/** Create a branch at a revision and optionally check it out. */
+export async function createBranch(cwd: string, name: string, at: string, checkout: boolean): Promise<void> {
+	await git(cwd, checkout ? ["checkout", "-b", name, at] : ["branch", name, at]);
+}
+
+/** Create a lightweight tag, or an annotated tag when a message is supplied. */
+export async function createTag(cwd: string, name: string, at: string, message?: string): Promise<void> {
+	await git(cwd, message === undefined ? ["tag", name, at] : ["tag", "-a", name, "-m", message, at]);
+}
+
+/** Delete a local branch, requiring it to be merged unless forced. */
+export async function deleteBranch(cwd: string, name: string, force: boolean): Promise<void> {
+	await git(cwd, ["branch", force ? "-D" : "-d", name]);
+}
+
+/** Delete one branch from a remote. */
+export async function deleteRemoteBranch(cwd: string, remoteName: string, branchName: string): Promise<void> {
+	await git(cwd, ["push", remoteName, "--delete", branchName], NETWORK_TIMEOUT_MS);
+}
+
+/** Delete a local tag. */
+export async function deleteTag(cwd: string, name: string): Promise<void> {
+	await git(cwd, ["tag", "-d", name]);
+}
+
+/** Rename a local branch. */
+export async function renameBranch(cwd: string, oldName: string, newName: string): Promise<void> {
+	await git(cwd, ["branch", "-m", oldName, newName]);
+}
+
+/** Merge a ref into the current branch. */
+export async function merge(cwd: string, ref: string, noFf: boolean): Promise<void> {
+	await git(cwd, noFf ? ["merge", "--no-ff", ref] : ["merge", ref]);
+}
+
+/** Apply one commit, selecting a parent when the source is a merge commit. */
+export async function cherryPick(cwd: string, sha: string, mainline?: number): Promise<void> {
+	await git(cwd, mainline === undefined ? ["cherry-pick", sha] : ["cherry-pick", "-m", String(mainline), sha]);
+}
+
+/** Revert one commit without opening an editor. */
+export async function revertCommit(cwd: string, sha: string, mainline?: number): Promise<void> {
+	const args = ["revert", "--no-edit"];
+	if (mainline !== undefined) args.push("-m", String(mainline));
+	args.push(sha);
+	await git(cwd, args);
+}
+
+/** Rewrite HEAD's message while reusing its tree rather than the staged index. */
+export async function amendCommitMessage(cwd: string, message: string): Promise<void> {
+	await git(cwd, ["commit", "--amend", "--only", "-m", message]);
+}
+
+async function rebaseWithAbort(cwd: string, args: string[]): Promise<void> {
+	try {
+		await git(cwd, args);
+	} catch (error) {
+		// Rebase failures leave sequencer state behind. The graph treats rebase
+		// actions as atomic, so clean it up while preserving the original error.
+		await tryGit(cwd, ["rebase", "--abort"]);
+		throw error;
+	}
+}
+
+/** Remove one commit from the current branch's history. */
+export async function dropCommit(cwd: string, sha: string): Promise<void> {
+	await rebaseWithAbort(cwd, ["rebase", "--onto", `${sha}^`, sha]);
+}
+
+/** Replay the current branch on top of one revision. */
+export async function rebaseOnto(cwd: string, sha: string): Promise<void> {
+	await rebaseWithAbort(cwd, ["rebase", sha]);
+}
+
+/** Pull one remote branch with merge semantics, leaving conflicts for the user. */
+export async function pull(cwd: string, remoteName: string, branchName: string): Promise<void> {
+	await git(cwd, ["pull", "--no-rebase", remoteName, branchName], NETWORK_TIMEOUT_MS);
+}
+
+/** Stash tracked changes and optionally untracked paths. */
+export async function stashPush(cwd: string, message?: string, includeUntracked?: boolean): Promise<void> {
+	const args = ["stash", "push"];
+	if (includeUntracked) args.push("-u");
+	if (message !== undefined) args.push("-m", message);
+	await git(cwd, args);
+}
+
+/** Reset uncommitted tracked state while keeping or discarding worktree edits. */
+export async function resetUncommitted(cwd: string, mode: "mixed" | "hard"): Promise<void> {
+	await git(cwd, ["reset", `--${mode}`, "HEAD"]);
+}
+
+/** Permanently remove untracked files and, when requested, directories. */
+export async function cleanUntracked(cwd: string, directories: boolean): Promise<void> {
+	await git(cwd, ["clean", directories ? "-fd" : "-f"]);
+}
+
+/** Reset HEAD and the requested repository state to a commit. */
+export async function resetTo(cwd: string, sha: string, mode: "soft" | "mixed" | "hard"): Promise<void> {
+	await git(cwd, ["reset", `--${mode}`, sha]);
+}
+
+/** Per-file statistics between two arbitrary commits. */
+export async function compareCommits(cwd: string, from: string, to: string): Promise<DiffFile[]> {
+	const raw = await git(cwd, ["diff", "--no-ext-diff", "--no-renames", "--numstat", "-z", from, to]);
+	return parseNumStat(raw);
+}
+
+/** Both repository versions of a path at two arbitrary commits. */
+export async function compareFileVersions(
+	cwd: string,
+	from: string,
+	to: string,
+	relPath: string,
+): Promise<FileVersions> {
+	const mime = imageMimeForPath(relPath);
+	if (mime) {
+		const [originalBytes, modifiedBytes] = await Promise.all([
+			gitBuffer(cwd, ["show", `${from}:${relPath}`]),
+			gitBuffer(cwd, ["show", `${to}:${relPath}`]),
+		]);
+		const toUrl = (bytes: Buffer | null): string | null =>
+			bytes && bytes.length > 0 ? `data:${mime};base64,${bytes.toString("base64")}` : null;
+		return {
+			original: "",
+			modified: "",
+			image: { original: toUrl(originalBytes), modified: toUrl(modifiedBytes), mime },
+		};
+	}
+	const [original, modified] = await Promise.all([
+		tryGit(cwd, ["show", `${from}:${relPath}`]),
+		tryGit(cwd, ["show", `${to}:${relPath}`]),
+	]);
+	return { original, modified };
+}
+
+/** Fetch and prune the default remote; network operations get a generous timeout. */
+export async function fetch(cwd: string): Promise<void> {
+	await git(cwd, ["fetch", "--prune"], NETWORK_TIMEOUT_MS);
+}
+
+/** Compare HEAD with its configured upstream, or return null when none exists. */
+export async function aheadBehind(cwd: string): Promise<{ ahead: number; behind: number } | null> {
+	const raw = (await tryGit(cwd, ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])).trim();
+	if (!raw) return null;
+	const [aheadRaw, behindRaw] = raw.split(/\s+/);
+	const ahead = Number.parseInt(aheadRaw, 10);
+	const behind = Number.parseInt(behindRaw, 10);
+	return Number.isFinite(ahead) && Number.isFinite(behind) ? { ahead, behind } : null;
+}
+
+/**
+ * Fetch both sides of a file's diff: the base revision (HEAD for `worktree`, the
+ * merge-base for `branch`) versus the current working tree. Missing sides come
+ * back empty (new file → no original; deleted file → no modified).
+ */
+export async function fileVersions(cwd: string, mode: GitDiffMode, relPath: string): Promise<FileVersions> {
+	const ref = mode === "branch" ? await mergeBase(cwd) : "HEAD";
+	const mime = imageMimeForPath(relPath);
+	if (mime) {
+		const originalBytes = await gitBuffer(cwd, ["show", `${ref}:${relPath}`]);
+		let modifiedBytes: Buffer | null = null;
+		try {
+			modifiedBytes = await fs.readFile(path.join(cwd, relPath));
+		} catch {
+			// Deleted or unreadable in the working tree.
+		}
+		const toUrl = (bytes: Buffer | null): string | null =>
+			bytes && bytes.length > 0 ? `data:${mime};base64,${bytes.toString("base64")}` : null;
+		return {
+			original: "",
+			modified: "",
+			image: { original: toUrl(originalBytes), modified: toUrl(modifiedBytes), mime },
+		};
+	}
+	const original = await tryGit(cwd, ["show", `${ref}:${relPath}`]);
+	let modified = "";
+	try {
+		modified = await fs.readFile(path.join(cwd, relPath), "utf8");
+	} catch {
+		// Deleted or unreadable in the working tree.
+	}
+	return { original, modified };
+}
