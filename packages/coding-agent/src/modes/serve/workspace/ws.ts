@@ -10,6 +10,7 @@ import type { ServerWebSocket } from "bun";
 import type { WsData } from "../live-sessions";
 import * as fsService from "./fs-service";
 import * as gitService from "./git-service";
+import * as lspService from "./lsp-service";
 import { normalizeMetaRoot, WorkspaceMetaStore, workspaceMetaPath } from "./meta";
 import { PathEscapeError, resolveInside } from "./paths";
 import * as ptyService from "./pty-service";
@@ -28,6 +29,7 @@ const HELLO_FEATURES = [
 	WORKSPACE_FEATURES.meta,
 	WORKSPACE_FEATURES.pty,
 	WORKSPACE_FEATURES.tasks,
+	WORKSPACE_FEATURES.lsp,
 ];
 
 const sockets = new Set<WorkspaceSocket>();
@@ -86,6 +88,12 @@ function defaultResultFields(requestType: string): Record<string, unknown> {
 			return {};
 		case "workspace.tasks.list.request":
 			return { tasks: [], errors: [] };
+		case "workspace.lsp.sync.request":
+			return { servers: [] };
+		case "workspace.lsp.rpc.request":
+			return { results: [] };
+		case "workspace.lsp.diagnostics.request":
+			return { diagnostics: [] };
 		case "workspace.search.grep.request":
 			return { matches: [], totalMatches: 0, filesWithMatches: 0, limitReached: false };
 		default:
@@ -319,6 +327,12 @@ async function routeWorkspaceRequest(ws: WorkspaceSocket, frame: WorkspaceReques
 			return {};
 		case "workspace.tasks.list.request":
 			return await tasksService.list(frame.root);
+		case "workspace.lsp.sync.request":
+			return await lspService.sync(frame.root, frame.path, frame.content);
+		case "workspace.lsp.rpc.request":
+			return await lspService.rpc(frame.root, frame.path, frame.method, frame.params);
+		case "workspace.lsp.diagnostics.request":
+			return await lspService.diagnostics(frame.root, frame.path);
 		case "workspace.search.grep.request":
 			return await searchService.search(frame.root, frame.query, frame.options);
 		default:
@@ -348,6 +362,10 @@ async function sendMappedError(ws: WorkspaceSocket, frame: WorkspaceRequest, err
 	}
 	if (error instanceof PathEscapeError) {
 		sendError(ws, frame.type, frame.requestId, error.message, "path_escape");
+		return;
+	}
+	if (errorHasCode(error, "invalid_request")) {
+		sendError(ws, frame.type, frame.requestId, errorMessage(error), "invalid_request");
 		return;
 	}
 	if (errorHasCode(error, "ENOENT")) {

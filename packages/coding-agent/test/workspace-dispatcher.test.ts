@@ -154,7 +154,6 @@ async function createGitRepo(root: string): Promise<void> {
 	runGit(root, ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"]);
 }
 
-
 describe("workspace websocket dispatcher", () => {
 	let tempRoot: string;
 	let project: string;
@@ -191,7 +190,7 @@ describe("workspace websocket dispatcher", () => {
 		try {
 			const hello = await rpc(probe, "workspace.hello.request", { clientName: "test", clientVersion: "1" });
 			expect(hello.error).toBeNull();
-			expect(hello.features).toEqual(["fs", "git", "search", "git_graph", "meta", "pty", "tasks"]);
+			expect(hello.features).toEqual(["fs", "git", "search", "git_graph", "meta", "pty", "tasks", "lsp"]);
 			expect(typeof hello.serverVersion).toBe("string");
 
 			const listed = await rpc(probe, "workspace.fs.list.request", { root: project, path: "", showHidden: true });
@@ -218,7 +217,56 @@ describe("workspace websocket dispatcher", () => {
 
 			const search = await rpc(probe, "workspace.search.grep.request", { root: project, query: "needle" });
 			expect(search.totalMatches).toBe(2);
-			expect(asArray(search.matches, "search matches").some(match => asRecord(match, "match").path === "note.txt")).toBe(true);
+			expect(
+				asArray(search.matches, "search matches").some(match => asRecord(match, "match").path === "note.txt"),
+			).toBe(true);
+		} finally {
+			probe.ws.close();
+		}
+	});
+
+	it("routes LSP frames without requiring a language server", async () => {
+		await fs.writeFile(path.join(project, "document.xyz"), "no matching server\n");
+		const probe = await connectWorkspaceWs(baseUrl, TOKEN);
+		try {
+			const synced = await rpc(probe, "workspace.lsp.sync.request", {
+				root: project,
+				path: "document.xyz",
+			});
+			expect(synced.error).toBeNull();
+			expect(synced.servers).toEqual([]);
+
+			const diagnostics = await rpc(probe, "workspace.lsp.diagnostics.request", {
+				root: project,
+				path: "document.xyz",
+			});
+			expect(diagnostics.error).toBeNull();
+			expect(diagnostics.diagnostics).toEqual([]);
+
+			const disallowed = await rpc(probe, "workspace.lsp.rpc.request", {
+				root: project,
+				path: "document.xyz",
+				method: "workspace/executeCommand",
+				params: {},
+			});
+			expect(disallowed.errorCode).toBe("invalid_request");
+			expect(disallowed.results).toEqual([]);
+
+			const notification = await rpc(probe, "workspace.lsp.rpc.request", {
+				root: project,
+				path: "document.xyz",
+				method: "textDocument/didChange",
+				params: {},
+			});
+			expect(notification.errorCode).toBe("invalid_request");
+			expect(notification.results).toEqual([]);
+
+			const escaped = await rpc(probe, "workspace.lsp.sync.request", {
+				root: project,
+				path: "../outside",
+			});
+			expect(escaped.errorCode).toBe("path_escape");
+			expect(escaped.servers).toEqual([]);
 		} finally {
 			probe.ws.close();
 		}
@@ -271,7 +319,9 @@ describe("workspace websocket dispatcher", () => {
 			await Bun.sleep(250);
 
 			await fs.writeFile(path.join(project, "watched.txt"), "hello\n");
-			const event = await probe.next(frame => frame.type === "workspace.fs.watch.event" && frame.path === "watched.txt");
+			const event = await probe.next(
+				frame => frame.type === "workspace.fs.watch.event" && frame.path === "watched.txt",
+			);
 			expect(event.subscriptionId).toBe(subscriptionId);
 			expect(event.root).toBe(path.resolve(project));
 			const kind = event.kind;
@@ -318,9 +368,7 @@ describe("workspace websocket dispatcher", () => {
 			}
 			expect(output).toContain(marker);
 
-			const exited = probe.next(
-				frame => frame.type === "workspace.pty.exit.event" && frame.ptyId === spawned.ptyId,
-			);
+			const exited = probe.next(frame => frame.type === "workspace.pty.exit.event" && frame.ptyId === spawned.ptyId);
 			const killed = await rpc(probe, "workspace.pty.kill.request", { ptyId: spawned.ptyId });
 			expect(killed.error).toBeNull();
 			const exit = await exited;
