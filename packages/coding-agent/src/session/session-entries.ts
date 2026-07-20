@@ -94,6 +94,15 @@ export interface ServiceTierChangeEntry extends SessionEntryBase {
 	serviceTier: ServiceTierByFamily | null;
 }
 
+/** Records the OAuth account that served subsequent turns, for per-account stats attribution. */
+export interface AccountChangeEntry extends SessionEntryBase {
+	type: "account_change";
+	provider: string;
+	accountId?: string;
+	email?: string;
+	orgId?: string;
+}
+
 export interface CompactionEntry<T = unknown> extends SessionEntryBase {
 	type: "compaction";
 	summary: string;
@@ -176,6 +185,7 @@ declare module "@oh-my-pi/pi-agent-core/compaction/entries" {
 	interface CustomCompactionSessionEntries {
 		titleChange: TitleChangeEntry;
 		credentialPin: CredentialPinEntry;
+		accountChange: AccountChangeEntry;
 	}
 }
 
@@ -272,6 +282,7 @@ export type SessionEntry =
 	| ThinkingLevelChangeEntry
 	| ModelChangeEntry
 	| ServiceTierChangeEntry
+	| AccountChangeEntry
 	| CompactionEntry
 	| BranchSummaryEntry
 	| CustomEntry

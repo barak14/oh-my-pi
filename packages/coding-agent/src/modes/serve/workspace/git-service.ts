@@ -297,6 +297,11 @@ export async function commitFiles(cwd: string, sha: string): Promise<DiffFile[]>
 	return parseNumStat(raw);
 }
 
+/** Commit message body (everything after the subject line); empty when none. */
+export async function commitBody(cwd: string, sha: string): Promise<string> {
+	return (await git(cwd, ["log", "-1", "--no-color", "--format=%b", sha])).trimEnd();
+}
+
 /** Both repository versions of a path at a commit and its first parent. */
 export async function commitFileVersions(cwd: string, sha: string, relPath: string): Promise<FileVersions> {
 	const mime = imageMimeForPath(relPath);

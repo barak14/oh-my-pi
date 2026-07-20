@@ -34,6 +34,8 @@ function makeMessage(timestamp: number, entryId: string): MessageStats {
 			},
 		},
 		agentType: "main",
+		account: null,
+		accountEmail: null,
 	};
 }
 

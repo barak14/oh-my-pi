@@ -6,6 +6,7 @@ import { calculateUncachedInputCost, getBundledModel } from "@oh-my-pi/pi-catalo
 import { getConfigRootDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { classifyAgentType } from "./parser";
 import type {
+	AccountStats,
 	AgentType,
 	AgentTypeStats,
 	AggregatedStats,
@@ -150,6 +151,8 @@ export async function initDb(): Promise<Database> {
 			cost_total REAL NOT NULL,
 			cost_no_cache_input REAL,
 			agent_type TEXT NOT NULL DEFAULT 'main',
+			account TEXT,
+			account_email TEXT,
 			UNIQUE(session_file, entry_id)
 		);
 
@@ -244,6 +247,13 @@ export async function initDb(): Promise<Database> {
 		messagesTableExisted ? BACKFILL_PENDING : BACKFILL_COMPLETE,
 	);
 	db.run("CREATE INDEX IF NOT EXISTS idx_messages_timestamp_agent_type ON messages(timestamp, agent_type)");
+	if (!messageColumns.some(column => column.name === "account")) {
+		db.run("ALTER TABLE messages ADD COLUMN account TEXT");
+	}
+	if (!messageColumns.some(column => column.name === "account_email")) {
+		db.run("ALTER TABLE messages ADD COLUMN account_email TEXT");
+	}
+	db.run("CREATE INDEX IF NOT EXISTS idx_messages_timestamp_account ON messages(timestamp, account)");
 	// Each behavior-metric bump invalidates previously-ingested rows. We detect
 	// the stale schema by column name and drop the table; `IF NOT EXISTS` above
 	// already produced the new schema, but we want a clean wipe + re-ingest.
@@ -484,9 +494,9 @@ export function insertMessageStats(stats: MessageStats[]): number {
 			session_file, entry_id, folder, model, provider, api, timestamp,
 			duration, ttft, stop_reason, error_message,
 			input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, premium_requests,
-			cost_input, cost_output, cost_cache_read, cost_cache_write, cost_total, cost_no_cache_input, agent_type
+			cost_input, cost_output, cost_cache_read, cost_cache_write, cost_total, cost_no_cache_input, agent_type, account, account_email
 		)
-		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 		WHERE NOT EXISTS (
 			SELECT 1 FROM messages
 			WHERE entry_id = ? AND timestamp = ? AND session_file <> ?
@@ -526,6 +536,8 @@ export function insertMessageStats(stats: MessageStats[]): number {
 				cost.total,
 				noCacheInputCost,
 				s.agentType,
+				s.account,
+				s.accountEmail,
 				// `WHERE NOT EXISTS` binds: skip when a different session_file
 				// already holds this (entry_id, timestamp).
 				s.entryId,
@@ -601,12 +613,33 @@ function buildAggregatedStats(rows: AggregatedStatsRow[]): AggregatedStats {
 }
 
 /**
+ * Compose the `messages` filter clause shared by the dashboard queries. The
+ * account predicate, when present, always follows the timestamp cutoff so
+ * callers bind params in that order.
+ */
+function whereClause(hasCutoff: boolean, hasAccount: boolean): string {
+	const conditions: string[] = [];
+	if (hasCutoff) conditions.push("timestamp >= ?");
+	if (hasAccount) conditions.push("account = ?");
+	return conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+}
+
+/** Bind params for {@link whereClause}: cutoff first, then account, matching the clause order. */
+function filterParams(cutoff: number | undefined, accountId: string | undefined): (number | string)[] {
+	const params: (number | string)[] = [];
+	if (cutoff !== undefined) params.push(cutoff);
+	if (accountId !== undefined) params.push(accountId);
+	return params;
+}
+
+/**
  * Get overall aggregated stats.
  */
-export function getOverallStats(cutoff?: number): AggregatedStats {
+export function getOverallStats(cutoff?: number, accountId?: string): AggregatedStats {
 	if (!db) return buildAggregatedStats([]);
 
 	const hasCutoff = cutoff !== undefined && cutoff > 0;
+	const hasAccount = accountId !== undefined && accountId.length > 0;
 	const stmt = db.prepare(`
 		SELECT
 			COUNT(*) as total_requests,
@@ -627,19 +660,22 @@ export function getOverallStats(cutoff?: number): AggregatedStats {
 			MIN(timestamp) as first_timestamp,
 			MAX(timestamp) as last_timestamp
 		FROM messages
-		${hasCutoff ? "WHERE timestamp >= ?" : ""}
+		${whereClause(hasCutoff, hasAccount)}
 	`);
 
-	const rows = hasCutoff ? stmt.all(cutoff) : stmt.all();
-	return buildAggregatedStats(rows as AggregatedStatsRow[]);
+	const rows = stmt.all(
+		...filterParams(hasCutoff ? cutoff : undefined, hasAccount ? accountId : undefined),
+	) as AggregatedStatsRow[];
+	return buildAggregatedStats(rows);
 }
 /**
  * Get stats grouped by model.
  */
-export function getStatsByModel(cutoff?: number): ModelStats[] {
+export function getStatsByModel(cutoff?: number, accountId?: string): ModelStats[] {
 	if (!db) return [];
 
 	const hasCutoff = cutoff !== undefined && cutoff > 0;
+	const hasAccount = accountId !== undefined && accountId.length > 0;
 	const stmt = db.prepare(`
 		SELECT
 			model,
@@ -662,12 +698,14 @@ export function getStatsByModel(cutoff?: number): ModelStats[] {
 			MIN(timestamp) as first_timestamp,
 			MAX(timestamp) as last_timestamp
 		FROM messages
-		${hasCutoff ? "WHERE timestamp >= ?" : ""}
+		${whereClause(hasCutoff, hasAccount)}
 		GROUP BY model, provider
 		ORDER BY total_requests DESC
 	`);
 
-	const rows = (hasCutoff ? stmt.all(cutoff) : stmt.all()) as ModelStatsRow[];
+	const rows = stmt.all(
+		...filterParams(hasCutoff ? cutoff : undefined, hasAccount ? accountId : undefined),
+	) as ModelStatsRow[];
 	return rows.map(row => ({
 		model: row.model,
 		provider: row.provider,
@@ -678,10 +716,11 @@ export function getStatsByModel(cutoff?: number): ModelStats[] {
 /**
  * Get stats grouped by folder.
  */
-export function getStatsByFolder(cutoff?: number): FolderStats[] {
+export function getStatsByFolder(cutoff?: number, accountId?: string): FolderStats[] {
 	if (!db) return [];
 
 	const hasCutoff = cutoff !== undefined && cutoff > 0;
+	const hasAccount = accountId !== undefined && accountId.length > 0;
 	const stmt = db.prepare(`
 		SELECT
 			folder,
@@ -703,14 +742,65 @@ export function getStatsByFolder(cutoff?: number): FolderStats[] {
 			MIN(timestamp) as first_timestamp,
 			MAX(timestamp) as last_timestamp
 		FROM messages
-		${hasCutoff ? "WHERE timestamp >= ?" : ""}
+		${whereClause(hasCutoff, hasAccount)}
 		GROUP BY folder
 		ORDER BY total_requests DESC
 	`);
 
-	const rows = (hasCutoff ? stmt.all(cutoff) : stmt.all()) as FolderStatsRow[];
+	const rows = stmt.all(
+		...filterParams(hasCutoff ? cutoff : undefined, hasAccount ? accountId : undefined),
+	) as FolderStatsRow[];
 	return rows.map(row => ({
 		folder: row.folder,
+		...buildAggregatedStats([row]),
+	}));
+}
+
+/**
+ * Get stats grouped by resolved OAuth account. Rows without a resolved
+ * `account` (pre-rollout / unresolved) are excluded here but still counted in
+ * every other rollup. `email` is the most recent non-null label seen for the
+ * account, or null when only the id was ever recorded.
+ */
+export function getStatsByAccount(cutoff?: number): AccountStats[] {
+	if (!db) return [];
+
+	const hasCutoff = cutoff !== undefined && cutoff > 0;
+	const stmt = db.prepare(`
+		SELECT
+			account,
+			provider,
+			MAX(account_email) as email,
+			COUNT(*) as total_requests,
+			SUM(CASE WHEN stop_reason = 'error' THEN 1 ELSE 0 END) as failed_requests,
+			SUM(input_tokens) as total_input_tokens,
+			SUM(output_tokens) as total_output_tokens,
+			SUM(cache_read_tokens) as total_cache_read_tokens,
+			SUM(cache_write_tokens) as total_cache_write_tokens,
+			SUM(premium_requests) as total_premium_requests,
+			SUM(cost_total) as total_cost,
+			SUM(CASE WHEN cost_no_cache_input > 0
+				THEN cost_input + cost_cache_read + cost_cache_write
+				ELSE 0 END) as total_cached_prompt_cost,
+			SUM(cost_no_cache_input) as total_no_cache_input_cost,
+			AVG(duration) as avg_duration,
+			AVG(ttft) as avg_ttft,
+			AVG(CASE WHEN duration > 0 THEN output_tokens * 1000.0 / duration ELSE NULL END) as avg_tokens_per_second,
+			MIN(timestamp) as first_timestamp,
+			MAX(timestamp) as last_timestamp
+		FROM messages
+		WHERE account IS NOT NULL${hasCutoff ? " AND timestamp >= ?" : ""}
+		GROUP BY account, provider
+		ORDER BY total_requests DESC
+	`);
+
+	const rows = (hasCutoff ? stmt.all(cutoff) : stmt.all()) as Array<
+		AggregatedStatsRow & { account: string; provider: string; email: string | null }
+	>;
+	return rows.map(row => ({
+		accountId: row.account,
+		email: row.email ?? null,
+		provider: row.provider,
 		...buildAggregatedStats([row]),
 	}));
 }
@@ -720,10 +810,11 @@ export function getStatsByFolder(cutoff?: number): FolderStats[] {
  * Token columns are explicit so the dashboard's share denominator matches the
  * counts it renders. Rows missing `agent_type` (defensive) fall back to "main".
  */
-export function getStatsByAgentType(cutoff?: number): AgentTypeStats[] {
+export function getStatsByAgentType(cutoff?: number, accountId?: string): AgentTypeStats[] {
 	if (!db) return [];
 
 	const hasCutoff = cutoff !== undefined && cutoff > 0;
+	const hasAccount = accountId !== undefined && accountId.length > 0;
 	const stmt = db.prepare(`
 		SELECT
 			agent_type,
@@ -734,11 +825,19 @@ export function getStatsByAgentType(cutoff?: number): AgentTypeStats[] {
 			SUM(cache_write_tokens) as total_cache_write_tokens,
 			SUM(cost_total) as total_cost
 		FROM messages
-		${hasCutoff ? "WHERE timestamp >= ?" : ""}
+		${whereClause(hasCutoff, hasAccount)}
 		GROUP BY agent_type
 	`);
 
-	const rows = (hasCutoff ? stmt.all(cutoff) : stmt.all()) as any[];
+	const rows = stmt.all(...filterParams(hasCutoff ? cutoff : undefined, hasAccount ? accountId : undefined)) as Array<{
+		agent_type: string;
+		total_requests: number;
+		total_input_tokens: number;
+		total_output_tokens: number;
+		total_cache_read_tokens: number;
+		total_cache_write_tokens: number;
+		total_cost: number;
+	}>;
 	return rows.map(row => ({
 		agentType: (row.agent_type as AgentType) ?? "main",
 		totalRequests: row.total_requests || 0,
@@ -753,10 +852,16 @@ export function getStatsByAgentType(cutoff?: number): AgentTypeStats[] {
 /**
  * Get time series data.
  */
-export function getTimeSeries(hours = 24, cutoff?: number | null, bucketMs = 60 * 60 * 1000): TimeSeriesPoint[] {
+export function getTimeSeries(
+	hours = 24,
+	cutoff?: number | null,
+	bucketMs = 60 * 60 * 1000,
+	accountId?: string,
+): TimeSeriesPoint[] {
 	if (!db) return [];
 
 	const hasCutoff = cutoff !== null;
+	const hasAccount = accountId !== undefined && accountId.length > 0;
 	const seriesCutoff = hasCutoff ? (cutoff ?? Date.now() - hours * 60 * 60 * 1000) : 0;
 
 	const stmt = db.prepare(`
@@ -767,14 +872,16 @@ export function getTimeSeries(hours = 24, cutoff?: number | null, bucketMs = 60 
 			SUM(total_tokens) as tokens,
 			SUM(cost_total) as cost
 		FROM messages
-		${hasCutoff ? "WHERE timestamp >= ?" : ""}
+		${whereClause(hasCutoff, hasAccount)}
 		GROUP BY bucket
 		ORDER BY bucket ASC
 	`);
 
-	const rows = hasCutoff
-		? (stmt.all(bucketMs, bucketMs, seriesCutoff) as any[])
-		: (stmt.all(bucketMs, bucketMs) as any[]);
+	const rows = stmt.all(
+		bucketMs,
+		bucketMs,
+		...filterParams(hasCutoff ? seriesCutoff : undefined, hasAccount ? accountId : undefined),
+	) as Array<{ bucket: number; requests: number; errors: number; tokens: number; cost: number }>;
 	return rows.map(row => ({
 		timestamp: row.bucket,
 		requests: row.requests,
@@ -794,10 +901,12 @@ export function getModelTimeSeries(
 	days = 14,
 	cutoff?: number | null,
 	bucketMs = 24 * 60 * 60 * 1000,
+	accountId?: string,
 ): ModelTimeSeriesPoint[] {
 	if (!db) return [];
 
 	const hasCutoff = cutoff !== null;
+	const hasAccount = accountId !== undefined && accountId.length > 0;
 	const seriesCutoff = hasCutoff ? (cutoff ?? Date.now() - days * 24 * 60 * 60 * 1000) : 0;
 
 	const stmt = db.prepare(`
@@ -807,12 +916,16 @@ export function getModelTimeSeries(
 			provider,
 			COUNT(*) as requests
 		FROM messages
-		${hasCutoff ? "WHERE timestamp >= ?" : ""}
+		${whereClause(hasCutoff, hasAccount)}
 		GROUP BY bucket, model, provider
 		ORDER BY bucket ASC
 	`);
 
-	const rowsRaw = hasCutoff ? stmt.all(bucketMs, bucketMs, seriesCutoff) : stmt.all(bucketMs, bucketMs);
+	const rowsRaw = stmt.all(
+		bucketMs,
+		bucketMs,
+		...filterParams(hasCutoff ? seriesCutoff : undefined, hasAccount ? accountId : undefined),
+	);
 	const rows = rowsRaw as Array<{ bucket: number; model: string; provider: string; requests: number }>;
 	return rows.map(row => ({
 		timestamp: row.bucket,
@@ -967,10 +1080,12 @@ export function getModelPerformanceSeries(
 	days = 14,
 	cutoff?: number | null,
 	bucketMs = 24 * 60 * 60 * 1000,
+	accountId?: string,
 ): ModelPerformancePoint[] {
 	if (!db) return [];
 
 	const hasCutoff = cutoff !== null;
+	const hasAccount = accountId !== undefined && accountId.length > 0;
 	const seriesCutoff = hasCutoff ? (cutoff ?? Date.now() - days * 24 * 60 * 60 * 1000) : 0;
 
 	const stmt = db.prepare(`
@@ -982,12 +1097,16 @@ export function getModelPerformanceSeries(
 			AVG(ttft) as avg_ttft,
 			AVG(CASE WHEN duration > 0 THEN output_tokens * 1000.0 / duration ELSE NULL END) as avg_tokens_per_second
 		FROM messages
-		${hasCutoff ? "WHERE timestamp >= ?" : ""}
+		${whereClause(hasCutoff, hasAccount)}
 		GROUP BY bucket, model, provider
 		ORDER BY bucket ASC
 	`);
 
-	const rowsRaw = hasCutoff ? stmt.all(bucketMs, bucketMs, seriesCutoff) : stmt.all(bucketMs, bucketMs);
+	const rowsRaw = stmt.all(
+		bucketMs,
+		bucketMs,
+		...filterParams(hasCutoff ? seriesCutoff : undefined, hasAccount ? accountId : undefined),
+	);
 	const rows = rowsRaw as Array<{
 		bucket: number;
 		model: string;
@@ -1056,6 +1175,8 @@ function rowToMessageStats(row: any): MessageStats {
 			},
 		},
 		agentType: (row.agent_type as AgentType) ?? "main",
+		account: row.account ?? null,
+		accountEmail: row.account_email ?? null,
 	};
 }
 
@@ -1093,10 +1214,11 @@ export function getMessageById(id: number): MessageStats | null {
 /**
  * Get daily cost time series data for the last N days, broken down by model.
  */
-export function getCostTimeSeries(days = 90, cutoff?: number | null): CostTimeSeriesPoint[] {
+export function getCostTimeSeries(days = 90, cutoff?: number | null, accountId?: string): CostTimeSeriesPoint[] {
 	if (!db) return [];
 
 	const hasCutoff = cutoff !== null;
+	const hasAccount = accountId !== undefined && accountId.length > 0;
 	const seriesCutoff = hasCutoff ? (cutoff ?? Date.now() - days * 24 * 60 * 60 * 1000) : 0;
 
 	const stmt = db.prepare(`
@@ -1111,12 +1233,24 @@ export function getCostTimeSeries(days = 90, cutoff?: number | null): CostTimeSe
 			SUM(cost_cache_write) as cost_cache_write,
 			COUNT(*) as requests
 		FROM messages
-		${hasCutoff ? "WHERE timestamp >= ?" : ""}
+		${whereClause(hasCutoff, hasAccount)}
 		GROUP BY bucket, model, provider
 		ORDER BY bucket ASC
 	`);
 
-	const rows = hasCutoff ? (stmt.all(seriesCutoff) as any[]) : (stmt.all() as any[]);
+	const rows = stmt.all(
+		...filterParams(hasCutoff ? seriesCutoff : undefined, hasAccount ? accountId : undefined),
+	) as Array<{
+		bucket: number;
+		model: string;
+		provider: string;
+		cost: number;
+		cost_input: number;
+		cost_output: number;
+		cost_cache_read: number;
+		cost_cache_write: number;
+		requests: number;
+	}>;
 	return rows.map(row => ({
 		timestamp: row.bucket,
 		model: row.model,

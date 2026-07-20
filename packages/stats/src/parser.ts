@@ -14,6 +14,7 @@ import { getSessionsDir, isEnoent, readLines } from "@oh-my-pi/pi-utils";
 import type {
 	AgentType,
 	MessageStats,
+	SessionAccountChangeEntry,
 	SessionEntry,
 	SessionMessageEntry,
 	SessionServiceTierChangeEntry,
@@ -90,6 +91,23 @@ function isServiceTierChange(entry: SessionEntry): entry is SessionServiceTierCh
 	return entry.type === "service_tier_change";
 }
 
+interface SessionAccountInfo {
+	accountId?: string;
+	email?: string;
+}
+
+function isAccountChange(entry: SessionEntry): entry is SessionAccountChangeEntry {
+	return entry.type === "account_change";
+}
+
+/** Normalize an account_change entry to the id/email we attribute forward, or undefined when it carries no usable id. */
+function accountInfoFromEntry(entry: SessionAccountChangeEntry): SessionAccountInfo | undefined {
+	const accountId = typeof entry.accountId === "string" && entry.accountId.length > 0 ? entry.accountId : undefined;
+	if (!accountId) return undefined;
+	const email = typeof entry.email === "string" && entry.email.length > 0 ? entry.email : undefined;
+	return { accountId, email };
+}
+
 /**
  * Check if an entry is a tool-result message.
  */
@@ -159,6 +177,7 @@ function extractStats(
 	entry: SessionMessageEntry,
 	currentServiceTier: ServiceTierByFamily | undefined,
 	agentType: AgentType,
+	currentAccount: SessionAccountInfo | undefined,
 ): MessageStats | null {
 	const msg = entry.message as AssistantMessage;
 	if (msg?.role !== "assistant") return null;
@@ -212,6 +231,8 @@ function extractStats(
 		errorMessage: msg.errorMessage ?? null,
 		usage,
 		agentType,
+		account: currentAccount?.accountId ?? null,
+		accountEmail: currentAccount?.email ?? null,
 	};
 }
 
@@ -344,6 +365,14 @@ function scanLastServiceTier(bytes: Uint8Array): ServiceTierByFamily | undefined
 	});
 	return currentServiceTier;
 }
+
+function scanLastAccount(bytes: Uint8Array): SessionAccountInfo | undefined {
+	let currentAccount: SessionAccountInfo | undefined;
+	visitSessionEntriesLenient(bytes, entry => {
+		if (isAccountChange(entry)) currentAccount = accountInfoFromEntry(entry);
+	});
+	return currentAccount;
+}
 /**
  * Parse a session file and extract all assistant message stats.
  * Uses incremental reading with offset tracking.
@@ -390,12 +419,18 @@ export async function parseSessionFile(sessionPath: string, fromOffset = 0): Pro
 	const unprocessed = bytes.subarray(start);
 	const { entries, read } = parseSessionEntriesLenient(unprocessed);
 	let currentServiceTier: ServiceTierByFamily | undefined;
+	let currentAccount: SessionAccountInfo | undefined;
 	if (start > 0) {
 		currentServiceTier = scanLastServiceTier(bytes.subarray(0, start));
+		currentAccount = scanLastAccount(bytes.subarray(0, start));
 	}
 	for (const entry of entries) {
 		if (isServiceTierChange(entry)) {
 			currentServiceTier = coerceServiceTierByFamily(entry.serviceTier);
+			continue;
+		}
+		if (isAccountChange(entry)) {
+			currentAccount = accountInfoFromEntry(entry);
 			continue;
 		}
 		if (isUserMessage(entry)) {
@@ -412,7 +447,7 @@ export async function parseSessionFile(sessionPath: string, fromOffset = 0): Pro
 			continue;
 		}
 		if (isAssistantMessage(entry)) {
-			const msgStats = extractStats(sessionPath, folder, entry, currentServiceTier, agentType);
+			const msgStats = extractStats(sessionPath, folder, entry, currentServiceTier, agentType, currentAccount);
 			if (msgStats) stats.push(msgStats);
 			toolCalls.push(...extractToolCalls(sessionPath, folder, entry, agentType));
 			// Link assistant's responding model back to the user message it answered.

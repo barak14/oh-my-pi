@@ -63,6 +63,18 @@ export interface FolderStats extends AggregatedStats {
 }
 
 /**
+ * Stats grouped by resolved OAuth account. Only accounts with a resolved id
+ * appear; `email` is null when the account id is known but its human label is
+ * not. Populated go-forward (see D3 in docs/insights-spec.md) — pre-rollout
+ * requests still count in every other rollup but carry no account.
+ */
+export interface AccountStats extends AggregatedStats {
+	accountId: string;
+	email: string | null;
+	provider: string;
+}
+
+/**
  * Time series data point.
  */
 export interface TimeSeriesPoint {
@@ -138,6 +150,7 @@ export interface DashboardStats {
 	overall: AggregatedStats;
 	byModel: ModelStats[];
 	byFolder: FolderStats[];
+	byAccount: AccountStats[];
 	byAgentType: AgentTypeStats[];
 	timeSeries: TimeSeriesPoint[];
 	modelSeries: ModelTimeSeriesPoint[];

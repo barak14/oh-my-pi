@@ -35,6 +35,10 @@ export interface MessageStats {
 	usage: Usage;
 	/** Which agent produced this message (main agent, task subagent, advisor) */
 	agentType: AgentType;
+	/** Resolved OAuth account id for the credential that served this request (null pre-rollout / unresolved). */
+	account: string | null;
+	/** Resolved account email for display (null when unknown even if the id is known). */
+	accountEmail: string | null;
 }
 
 /**
@@ -75,7 +79,23 @@ export interface SessionServiceTierChangeEntry {
 	serviceTier: ServiceTierByFamily | ServiceTier | null;
 }
 
-export type SessionEntry = SessionHeader | SessionMessageEntry | SessionServiceTierChangeEntry | { type: string };
+export interface SessionAccountChangeEntry {
+	type: "account_change";
+	id: string;
+	parentId?: string | null;
+	timestamp: string;
+	provider: string;
+	accountId?: string;
+	email?: string;
+	orgId?: string;
+}
+
+export type SessionEntry =
+	| SessionHeader
+	| SessionMessageEntry
+	| SessionServiceTierChangeEntry
+	| SessionAccountChangeEntry
+	| { type: string };
 
 /**
  * Behavioral stats extracted from a single user message.

@@ -1,16 +1,16 @@
-import type { ServerWebSocket } from "bun";
+import { VERSION } from "@oh-my-pi/pi-utils";
 import {
+	type ErrorCode,
+	parseWorkspaceFrame,
 	TERMINAL_OPCODES,
 	WORKSPACE_FEATURES,
-	type ErrorCode,
 	type WorkspaceFrame,
-	parseWorkspaceFrame,
 } from "@omp-desktop/protocol";
-import { VERSION } from "@oh-my-pi/pi-utils";
+import type { ServerWebSocket } from "bun";
 import type { WsData } from "../live-sessions";
 import * as fsService from "./fs-service";
 import * as gitService from "./git-service";
-import { WorkspaceMetaStore, normalizeMetaRoot, workspaceMetaPath } from "./meta";
+import { normalizeMetaRoot, WorkspaceMetaStore, workspaceMetaPath } from "./meta";
 import { PathEscapeError, resolveInside } from "./paths";
 import * as ptyService from "./pty-service";
 import * as searchService from "./search-service";
@@ -98,7 +98,12 @@ function responseTypeFor(requestType: string): string {
 }
 
 function sendResponse(ws: WorkspaceSocket, frame: WorkspaceRequest, result: object): void {
-	ws.send(JSON.stringify({ type: responseTypeFor(frame.type), payload: { ...result, requestId: frame.requestId, error: null } }));
+	ws.send(
+		JSON.stringify({
+			type: responseTypeFor(frame.type),
+			payload: { ...result, requestId: frame.requestId, error: null },
+		}),
+	);
 }
 
 function sendError(
@@ -129,7 +134,11 @@ function errorHasCode(error: unknown, expected: string): boolean {
 
 function isNotARepo(error: unknown): boolean {
 	const message = errorMessage(error).toLowerCase();
-	return message.includes("not a git repository") || message.includes("not a git repo") || message.includes("not a repository");
+	return (
+		message.includes("not a git repository") ||
+		message.includes("not a git repo") ||
+		message.includes("not a repository")
+	);
 }
 
 function isTooLarge(error: unknown): boolean {
@@ -196,8 +205,13 @@ async function routeWorkspaceRequest(ws: WorkspaceSocket, frame: WorkspaceReques
 			return { commits: await gitService.log(frame.root, frame.options) };
 		case "workspace.git.refs.request":
 			return await gitService.refs(frame.root);
-		case "workspace.git.commit_files.request":
-			return { files: await gitService.commitFiles(frame.root, frame.sha) };
+		case "workspace.git.commit_files.request": {
+			const [files, body] = await Promise.all([
+				gitService.commitFiles(frame.root, frame.sha),
+				gitService.commitBody(frame.root, frame.sha),
+			]);
+			return { files, body };
+		}
 		case "workspace.git.commit_file_versions.request":
 			assertRelativePathInside(frame.root, frame.path);
 			return await gitService.commitFileVersions(frame.root, frame.sha, frame.path);
@@ -386,7 +400,12 @@ export function handleWorkspaceMessage(ws: WorkspaceSocket, raw: string | Buffer
 		if (parsed && typeof parsed === "object" && "type" in parsed && "requestId" in parsed) {
 			const type = parsed.type;
 			const requestId = parsed.requestId;
-			if (typeof type === "string" && type.startsWith("workspace.") && type.endsWith(".request") && typeof requestId === "string") {
+			if (
+				typeof type === "string" &&
+				type.startsWith("workspace.") &&
+				type.endsWith(".request") &&
+				typeof requestId === "string"
+			) {
 				sendError(ws, type, requestId, "invalid request", "invalid_request");
 			}
 		}

@@ -100,6 +100,8 @@ function makeStat(sessionFile: string, entryId: string, timestamp: number, premi
 			cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
 		},
 		agentType: "main",
+		account: null,
+		accountEmail: null,
 	};
 }
 

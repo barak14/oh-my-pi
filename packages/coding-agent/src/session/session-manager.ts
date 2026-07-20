@@ -34,6 +34,7 @@ import {
 } from "./messages";
 import { type BuildSessionContextOptions, buildSessionContext, type SessionContext } from "./session-context";
 import {
+	type AccountChangeEntry,
 	type BranchSummaryEntry,
 	type CompactionEntry,
 	type CredentialPinEntry,
@@ -219,6 +220,7 @@ function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {
 		case "model_change":
 		case "thinking_level_change":
 		case "service_tier_change":
+		case "account_change":
 		case "mode_change":
 		case "credential_pin":
 			return true;
@@ -2195,6 +2197,12 @@ export class SessionManager {
 
 	appendServiceTierChange(serviceTier: ServiceTierByFamily | null): string {
 		const entry: ServiceTierChangeEntry = { type: "service_tier_change", ...this.#freshEntryFields(), serviceTier };
+		this.#recordEntry(entry);
+		return entry.id;
+	}
+
+	appendAccountChange(account: { provider: string; accountId?: string; email?: string; orgId?: string }): string {
+		const entry: AccountChangeEntry = { type: "account_change", ...this.#freshEntryFields(), ...account };
 		this.#recordEntry(entry);
 		return entry.id;
 	}

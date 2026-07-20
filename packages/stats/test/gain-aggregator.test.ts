@@ -37,6 +37,8 @@ function makeMessage(sessionFile: string, folder: string, entryId: string, times
 			},
 		},
 		agentType: "main",
+		account: null,
+		accountEmail: null,
 	};
 }
 

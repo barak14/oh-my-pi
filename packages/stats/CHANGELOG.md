@@ -63,6 +63,9 @@
 ### Changed
 
 - Clarified overview token accounting by separating uncached input from cache reads and showing the conversation-token total used by the agent breakdown.
+### Added
+
+- Added a per-account (`byAccount`) dashboard rollup and an optional `account` filter across every aggregate. The parser reads a new `account_change` session-log entry and stamps the resolved OAuth account id/email onto subsequent assistant messages (new nullable `account`/`account_email` columns on `messages`, populated go-forward; existing rows migrate cleanly and stay account-less). `getDashboardStats(range, accountId?)` narrows every rollup to the requested account except `byAccount`, which always returns the full account list; accounts appear only once an id is resolved, and `email` is null when only the id is known.
 
 ## [17.0.5] - 2026-07-18
 

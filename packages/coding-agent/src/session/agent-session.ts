@@ -631,6 +631,8 @@ export class AgentSession {
 	// Routing caches shared across the session.
 	#usageCache: UsageCache | undefined = undefined;
 	#localProbeCache: LocalProbeCache | undefined = undefined;
+	/** Key of the last `account_change` entry written, to suppress duplicate emits across turns. */
+	#lastEmittedAccountKey: string | undefined;
 
 	#transformContext: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
 	#onPayload: SimpleStreamOptions["onPayload"] | undefined;
@@ -2565,12 +2567,38 @@ export class AgentSession {
 		return true;
 	}
 
+	/**
+	 * Record an `account_change` session entry when the resolved OAuth account
+	 * for the active provider differs from the last one recorded. Emitted at turn
+	 * start so the stats parser attributes subsequent assistant messages to the
+	 * right account. No entry is written when no account resolves (API-key
+	 * providers, unresolved OAuth) — those requests stay account-less (blank) in
+	 * per-account reporting per the go-forward, hide-unknown rule.
+	 */
+	#recordAccountChangeIfChanged(): void {
+		const provider = this.state.model?.provider ?? this.model?.provider;
+		if (!provider) return;
+		const identity = this.#modelRegistry.authStorage.getOAuthAccountIdentity(provider, this.sessionId);
+		const accountId = identity?.accountId;
+		if (!accountId) return;
+		const key = `${provider}\0${accountId}\0${identity?.email ?? ""}\0${identity?.orgId ?? ""}`;
+		if (key === this.#lastEmittedAccountKey) return;
+		this.#lastEmittedAccountKey = key;
+		this.sessionManager.appendAccountChange({
+			provider,
+			accountId,
+			email: identity?.email,
+			orgId: identity?.orgId,
+		});
+	}
+
 	#processAgentEvent = async (event: AgentEvent): Promise<void> => {
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
 		if (event.type === "agent_start") {
 			this.#prunedTerminalRefusal = undefined;
 			this.#emitRunState("running");
+			this.#recordAccountChangeIfChanged();
 		}
 		// Step the mid-run todo counter synchronously, BEFORE any await in this
 		// handler. The agent loop's next-turn `getAsideMessages` poll can run

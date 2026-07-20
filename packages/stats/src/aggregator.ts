@@ -17,6 +17,7 @@ import {
 	getOverallStats,
 	getProviderHourlyBurn,
 	getProviderTimeSeries,
+	getStatsByAccount,
 	getStatsByAgentType,
 	getStatsByFolder,
 	getStatsByModel,
@@ -418,7 +419,7 @@ export function getTimeRangeConfig(range?: string | null): TimeRangeConfig {
 /**
  * Get all dashboard stats.
  */
-export async function getDashboardStats(range?: string | null): Promise<DashboardStats> {
+export async function getDashboardStats(range?: string | null, accountId?: string): Promise<DashboardStats> {
 	await initDb();
 	const {
 		timeSeriesHours,
@@ -432,14 +433,20 @@ export async function getDashboardStats(range?: string | null): Promise<Dashboar
 	} = getTimeRangeConfig(range);
 
 	return {
-		overall: getOverallStats(cutoff ?? undefined),
-		byModel: getStatsByModel(cutoff ?? undefined),
-		byFolder: getStatsByFolder(cutoff ?? undefined),
-		byAgentType: getStatsByAgentType(cutoff ?? undefined),
-		timeSeries: getTimeSeries(timeSeriesHours, cutoff, timeSeriesBucketMs),
-		modelSeries: getModelTimeSeries(modelSeriesDays, cutoff, modelSeriesBucketMs),
-		modelPerformanceSeries: getModelPerformanceSeries(modelPerformanceDays, cutoff, modelPerformanceBucketMs),
-		costSeries: getCostTimeSeries(costSeriesDays, cutoff),
+		overall: getOverallStats(cutoff ?? undefined, accountId),
+		byModel: getStatsByModel(cutoff ?? undefined, accountId),
+		byFolder: getStatsByFolder(cutoff ?? undefined, accountId),
+		byAccount: getStatsByAccount(cutoff ?? undefined),
+		byAgentType: getStatsByAgentType(cutoff ?? undefined, accountId),
+		timeSeries: getTimeSeries(timeSeriesHours, cutoff, timeSeriesBucketMs, accountId),
+		modelSeries: getModelTimeSeries(modelSeriesDays, cutoff, modelSeriesBucketMs, accountId),
+		modelPerformanceSeries: getModelPerformanceSeries(
+			modelPerformanceDays,
+			cutoff,
+			modelPerformanceBucketMs,
+			accountId,
+		),
+		costSeries: getCostTimeSeries(costSeriesDays, cutoff, accountId),
 	};
 }
 

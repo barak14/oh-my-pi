@@ -1805,6 +1805,26 @@ export async function runRootCommand(
 				port: parsedArgs.port ?? 1357,
 				host: parsedArgs.host ?? "127.0.0.1",
 				token: parsedArgs.noAuth ? null : (parsedArgs.token ?? crypto.randomUUID()),
+				// Serve-level /api/usage: same per-credential aggregate the TUI
+				// statusline uses, with the AgentSession.fetchUsageReports baseUrl
+				// resolution mirrored (antigravity endpoint mode from settings).
+				fetchUsageReports: async signal => {
+					if (!authStorage.fetchUsageReports) return null;
+					return authStorage.fetchUsageReports({
+						baseUrlResolver: provider => {
+							if (provider === "google-antigravity") {
+								const endpointMode = settingsInstance.get("providers.antigravityEndpoint");
+								if (endpointMode === "sandbox") {
+									return "https://daily-cloudcode-pa.sandbox.googleapis.com";
+								} else if (endpointMode === "production") {
+									return "https://daily-cloudcode-pa.googleapis.com";
+								}
+							}
+							return modelRegistry.getProviderBaseUrl?.(provider);
+						},
+						signal,
+					});
+				},
 			});
 		} else {
 			// Resolve extension-registered CLI flags before creating the session so a

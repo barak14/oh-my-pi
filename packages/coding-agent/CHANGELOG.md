@@ -1412,6 +1412,9 @@
 - Fixed the Cursor-backed advisor losing entire turns when it selected server-native tools (`bash`, `grep`, etc.) outside its grant: exec-resolved native blocks are already rejected in-band by the advisor-scoped bridge, so they no longer trip the unavailable-tool quarantine and discard the `advise` emitted in the same turn ([#5900](https://github.com/can1357/oh-my-pi/issues/5900)).
 - Fixed custom `anthropic-messages` OAuth providers being unable to opt into configured Claude Code fingerprint header overrides. ([#5888](https://github.com/can1357/oh-my-pi/issues/5888))
 - Fixed authoritative providers (e.g. `openai-codex`) keeping unsupported bundled models selectable when a fresh model cache and an expired OAuth token coincided: built-in discovery now forces the OAuth refresh so the provider's model manager is constructed and prunes stale bundled entries (e.g. `gpt-5.4-nano`) instead of waiting out the cache TTL. ([#5364](https://github.com/can1357/oh-my-pi/issues/5364))
+### Added
+
+- Session transcripts now record an `account_change` entry at the start of each run, naming the OAuth account (id/email/org) resolved for the active provider so the stats engine can attribute per-account cost going forward (deduped when unchanged, omitted entirely when no OAuth account resolves). The serve `GET /api/stats` endpoint accepts an `account` query param that narrows every rollup except the full `byAccount` list.
 
 ## [17.0.5] - 2026-07-18
 

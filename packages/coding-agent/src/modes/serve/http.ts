@@ -7,6 +7,8 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { getCostDashboardStats, getDashboardStats, getModelDashboardStats, syncAllSessions } from "@oh-my-pi/omp-stats";
+import type { UsageReport } from "@oh-my-pi/pi-ai";
 import { isEnoent, isRecord, VERSION } from "@oh-my-pi/pi-utils";
 import type { SessionInfo, SessionStatus } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
@@ -15,6 +17,37 @@ import type { LiveSessionRegistry } from "./live-sessions";
 
 export interface ServeApiContext {
 	registry: LiveSessionRegistry;
+	/**
+	 * Aggregate per-credential usage/quota fetch (5h/7d windows etc.), wired
+	 * from the serve entrypoint's AuthStorage. Absent in tests → `/api/usage`
+	 * returns an empty report list rather than erroring.
+	 */
+	fetchUsageReports?: (signal?: AbortSignal) => Promise<UsageReport[] | null>;
+}
+
+/**
+ * Incremental stats sync is cheap after the first pass but not free; bound it
+ * to at most once per this window across all `/api/stats*` requests.
+ */
+const STATS_SYNC_MIN_INTERVAL_MS = 60_000;
+let lastStatsSyncAt = 0;
+let statsSyncInflight: Promise<unknown> | null = null;
+
+/** Sync session logs into the stats DB, coalescing concurrent callers. */
+async function ensureStatsSynced(): Promise<void> {
+	if (statsSyncInflight) {
+		await statsSyncInflight;
+		return;
+	}
+	if (Date.now() - lastStatsSyncAt < STATS_SYNC_MIN_INTERVAL_MS) return;
+	statsSyncInflight = syncAllSessions()
+		.then(() => {
+			lastStatsSyncAt = Date.now();
+		})
+		.finally(() => {
+			statsSyncInflight = null;
+		});
+	await statsSyncInflight;
 }
 
 /** {@link SessionInfo} minus the bulky `allMessagesText`, dates as epoch ms. */
@@ -111,6 +144,34 @@ export async function handleApi(req: Request, url: URL, ctx: ServeApiContext): P
 
 	if (pathname === "/api/health" && req.method === "GET") {
 		return Response.json({ ok: true, version: VERSION });
+	}
+
+	if (pathname === "/api/usage" && req.method === "GET") {
+		// Same contract as the auth-gateway's /v1/usage: UsageReports minus the
+		// heavy provider-specific `raw` payload. AuthStorage caches per
+		// credential (5-min TTL), so polling clients don't hammer providers.
+		const reports = (await ctx.fetchUsageReports?.(req.signal)) ?? [];
+		return Response.json({
+			generatedAt: Date.now(),
+			reports: reports.map(({ raw: _raw, ...report }) => report),
+		});
+	}
+
+	if (pathname === "/api/stats" && req.method === "GET") {
+		await ensureStatsSynced();
+		return Response.json(
+			await getDashboardStats(url.searchParams.get("range"), url.searchParams.get("account") ?? undefined),
+		);
+	}
+
+	if (pathname === "/api/stats/costs" && req.method === "GET") {
+		await ensureStatsSynced();
+		return Response.json(await getCostDashboardStats(url.searchParams.get("range")));
+	}
+
+	if (pathname === "/api/stats/model-dashboard" && req.method === "GET") {
+		await ensureStatsSynced();
+		return Response.json(await getModelDashboardStats(url.searchParams.get("range")));
 	}
 
 	if (pathname === "/api/projects") {

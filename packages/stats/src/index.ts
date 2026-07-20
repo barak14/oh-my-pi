@@ -7,7 +7,9 @@ import { closeDb } from "./db";
 import { formatStatsDashboardUrl, startServer } from "./server";
 
 export {
+	getCostDashboardStats,
 	getDashboardStats,
+	getModelDashboardStats,
 	getToolDashboardStats,
 	getTotalMessageCount,
 	type SyncOptions,
