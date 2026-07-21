@@ -1458,7 +1458,7 @@ export async function ensureFileOpen(client: LspClient, filePath: string, signal
 			signal,
 		);
 
-		client.openFiles.set(uri, { version: 1, languageId });
+		client.openFiles.set(uri, { version: 1, languageId, contentHash: Bun.hash.wyhash(content) });
 		client.lastActivity = Date.now();
 	})();
 
@@ -1533,10 +1533,20 @@ export async function syncContent(
 	}
 
 	const syncPromise = (async () => {
+		const contentHash = Bun.hash.wyhash(content);
+		const info = client.openFiles.get(uri);
+
+		if (info?.contentHash === contentHash) {
+			// Unchanged buffer (e.g. an editor resync after a reconnect): skip
+			// the didChange. Servers skip rebuilding identical content and never
+			// republish, so clearing `client.diagnostics` here would permanently
+			// drop the document's last diagnostics snapshot.
+			client.lastActivity = Date.now();
+			return;
+		}
+
 		// Clear stale diagnostics before syncing new content
 		client.diagnostics.delete(uri);
-
-		const info = client.openFiles.get(uri);
 
 		if (!info) {
 			// Open file with provided content instead of reading from disk
@@ -1555,12 +1565,13 @@ export async function syncContent(
 				},
 				signal,
 			);
-			client.openFiles.set(uri, { version: 1, languageId });
+			client.openFiles.set(uri, { version: 1, languageId, contentHash });
 			client.lastActivity = Date.now();
 			return;
 		}
 
 		const version = ++info.version;
+		info.contentHash = contentHash;
 		throwIfAborted(signal);
 		await sendNotification(
 			client,
@@ -1696,6 +1707,7 @@ export async function refreshFile(client: LspClient, filePath: string, signal?: 
 			throw err;
 		}
 		const version = ++info.version;
+		info.contentHash = Bun.hash.wyhash(content);
 		throwIfAborted(signal);
 
 		await sendNotification(

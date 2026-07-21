@@ -610,6 +610,13 @@ export interface LspTransport {
 export interface OpenFile {
 	version: number;
 	languageId: string;
+	/**
+	 * `Bun.hash` of the last text sent (didOpen/didChange). Lets `syncContent`
+	 * skip re-syncing identical content: servers skip rebuilding unchanged
+	 * documents and never republish diagnostics, so a redundant didChange after
+	 * clearing `client.diagnostics` would permanently drop the last snapshot.
+	 */
+	contentHash?: bigint;
 }
 
 export interface PendingRequest {
