@@ -43,69 +43,6 @@ function getMetaStore(): WorkspaceMetaStore {
 	return metaStore;
 }
 
-function defaultResultFields(requestType: string): Record<string, unknown> {
-	switch (requestType) {
-		case "workspace.hello.request":
-			return { serverVersion: "", features: [] };
-		case "workspace.fs.list.request":
-			return { entries: [] };
-		case "workspace.fs.read.request":
-			return { content: "", mtime: 0, truncated: false };
-		case "workspace.fs.write.request":
-			return { mtime: 0 };
-		case "workspace.fs.read_media.request":
-			return { dataUrl: "", mime: "application/octet-stream", size: 0, tooLarge: false };
-		case "workspace.fs.fuzzy.request":
-			return { matches: [] };
-		case "workspace.fs.watch.subscribe.request":
-			return { subscriptionId: "" };
-		case "workspace.fs.watch.unsubscribe.request":
-			return {};
-		case "workspace.git.status.request":
-			return { isRepo: false, branch: null, entries: [] };
-		case "workspace.git.diff.request":
-			return { diff: "" };
-		case "workspace.git.diff_stat.request":
-		case "workspace.git.commit_files.request":
-		case "workspace.git.compare.commits.request":
-			return { files: [] };
-		case "workspace.git.file_versions.request":
-		case "workspace.git.commit_file_versions.request":
-		case "workspace.git.compare.file_versions.request":
-			return { original: "", modified: "" };
-		case "workspace.git.log.request":
-			return { commits: [] };
-		case "workspace.git.refs.request":
-			return { refs: [], head: null, headBranch: null };
-		case "workspace.git.ahead_behind.request":
-			return { aheadBehind: null };
-		case "workspace.meta.list.request":
-			return { entries: {} };
-		case "workspace.meta.update.request":
-			return { entry: { archived: false, pinned: false, lastReadAt: null } };
-		case "workspace.pty.spawn.request":
-			return { ptyId: "", slot: 0 };
-		case "workspace.pty.resize.request":
-		case "workspace.pty.kill.request":
-			return {};
-		case "workspace.tasks.list.request":
-			return { tasks: [], errors: [] };
-		case "workspace.lsp.sync.request":
-			return { servers: [] };
-		case "workspace.lsp.rpc.request":
-			return { results: [] };
-		case "workspace.lsp.diagnostics.request":
-			return { diagnostics: [] };
-		case "workspace.settings.get.request":
-		case "workspace.settings.set.request":
-			return { tabs: [], settings: [] };
-		case "workspace.search.grep.request":
-			return { matches: [], totalMatches: 0, filesWithMatches: 0, limitReached: false };
-		default:
-			return {};
-	}
-}
-
 function responseTypeFor(requestType: string): string {
 	return requestType.endsWith(".request") ? `${requestType.slice(0, -".request".length)}.response` : requestType;
 }
@@ -130,7 +67,7 @@ function sendError(
 	ws.send(
 		JSON.stringify({
 			type: responseTypeFor(requestType),
-			payload: { ...defaultResultFields(requestType), ...extra, requestId, error: message, errorCode },
+			payload: { ...extra, requestId, error: message, errorCode },
 		}),
 	);
 }
@@ -174,179 +111,204 @@ function assertRelativePathInside(root: string, relative: string | undefined): v
 	if (relative !== undefined) resolveInside(root, relative);
 }
 
+type WorkspaceRequestType = WorkspaceRequest["type"];
+
+type RequestHandler<K extends WorkspaceRequestType> = (
+	ws: WorkspaceSocket,
+	frame: Extract<WorkspaceRequest, { type: K }>,
+) => Promise<object | null> | object | null;
+
+/**
+ * One handler per request type. The mapped type makes this exhaustive: a new
+ * frame with no handler is a compile error, not a silent no-response hang, and
+ * each handler sees its frame narrowed to the matching variant. A handler
+ * returns the result object to send, or `null` when it already responded itself
+ * (pty.spawn must reply before it activates the output stream).
+ */
+const requestHandlers: { [K in WorkspaceRequestType]: RequestHandler<K> } = {
+	"workspace.hello.request": () => ({ serverVersion: VERSION, features: HELLO_FEATURES }),
+	"workspace.fs.list.request": async (_ws, f) => ({ entries: await fsService.list(f.root, f.path, f.showHidden) }),
+	"workspace.fs.read.request": (_ws, f) => fsService.read(f.root, f.path),
+	"workspace.fs.write.request": (_ws, f) => fsService.write(f.root, f.path, f.content, f.ifMtime),
+	"workspace.fs.read_media.request": (_ws, f) => fsService.readMedia(f.root, f.path),
+	"workspace.fs.fuzzy.request": async (_ws, f) => ({ matches: await fsService.fuzzy(f.root, f.query, f.limit) }),
+	"workspace.fs.watch.subscribe.request": (ws, f) => {
+		const socketSubscriptions = subscriptions.get(ws);
+		if (!socketSubscriptions) throw new Error("workspace socket is not open");
+		const subscriptionId = crypto.randomUUID();
+		const watcher = watchWorkspace(f.root, event => {
+			ws.send(JSON.stringify({ type: "workspace.fs.watch.event", subscriptionId, ...event }));
+		});
+		socketSubscriptions.set(subscriptionId, watcher);
+		return { subscriptionId };
+	},
+	"workspace.fs.watch.unsubscribe.request": (ws, f) => {
+		const watcher = subscriptions.get(ws)?.get(f.subscriptionId);
+		watcher?.close();
+		subscriptions.get(ws)?.delete(f.subscriptionId);
+		return {};
+	},
+	"workspace.git.status.request": (_ws, f) => gitService.status(f.root),
+	"workspace.git.diff.request": async (_ws, f) => {
+		assertRelativePathInside(f.root, f.path);
+		return { diff: await gitService.diff(f.root, f.mode, f.path) };
+	},
+	"workspace.git.diff_stat.request": async (_ws, f) => ({ files: await gitService.diffStat(f.root, f.mode) }),
+	"workspace.git.file_versions.request": (_ws, f) => {
+		assertRelativePathInside(f.root, f.path);
+		return gitService.fileVersions(f.root, f.mode, f.path);
+	},
+	"workspace.git.log.request": async (_ws, f) => ({ commits: await gitService.log(f.root, f.options) }),
+	"workspace.git.refs.request": (_ws, f) => gitService.refs(f.root),
+	"workspace.git.commit_files.request": async (_ws, f) => {
+		const [files, body] = await Promise.all([gitService.commitFiles(f.root, f.sha), gitService.commitBody(f.root, f.sha)]);
+		return { files, body };
+	},
+	"workspace.git.commit_file_versions.request": (_ws, f) => {
+		assertRelativePathInside(f.root, f.path);
+		return gitService.commitFileVersions(f.root, f.sha, f.path);
+	},
+	"workspace.git.fetch.request": async (_ws, f) => {
+		await gitService.fetch(f.root);
+		return {};
+	},
+	"workspace.git.ahead_behind.request": async (_ws, f) => ({ aheadBehind: await gitService.aheadBehind(f.root) }),
+	"workspace.git.checkout.commit.request": async (_ws, f) => {
+		await gitService.checkoutCommit(f.root, f.sha);
+		return {};
+	},
+	"workspace.git.checkout.branch.request": async (_ws, f) => {
+		await gitService.checkoutBranch(f.root, f.name);
+		return {};
+	},
+	"workspace.git.checkout.remote_branch.request": async (_ws, f) => {
+		await gitService.checkoutRemoteBranch(f.root, f.remoteName, f.branchName);
+		return {};
+	},
+	"workspace.git.branch.create.request": async (_ws, f) => {
+		await gitService.createBranch(f.root, f.name, f.at, f.checkout);
+		return {};
+	},
+	"workspace.git.branch.rename.request": async (_ws, f) => {
+		await gitService.renameBranch(f.root, f.oldName, f.newName);
+		return {};
+	},
+	"workspace.git.branch.delete.request": async (_ws, f) => {
+		await gitService.deleteBranch(f.root, f.name, f.force);
+		return {};
+	},
+	"workspace.git.branch.delete_remote.request": async (_ws, f) => {
+		await gitService.deleteRemoteBranch(f.root, f.remoteName, f.branchName);
+		return {};
+	},
+	"workspace.git.tag.create.request": async (_ws, f) => {
+		await gitService.createTag(f.root, f.name, f.at, f.message);
+		return {};
+	},
+	"workspace.git.tag.delete.request": async (_ws, f) => {
+		await gitService.deleteTag(f.root, f.name);
+		return {};
+	},
+	"workspace.git.merge.request": async (_ws, f) => {
+		await gitService.merge(f.root, f.ref, f.noFf);
+		return {};
+	},
+	"workspace.git.cherry_pick.request": async (_ws, f) => {
+		await gitService.cherryPick(f.root, f.sha, f.mainline);
+		return {};
+	},
+	"workspace.git.revert.request": async (_ws, f) => {
+		await gitService.revertCommit(f.root, f.sha, f.mainline);
+		return {};
+	},
+	"workspace.git.reset.request": async (_ws, f) => {
+		await gitService.resetTo(f.root, f.sha, f.mode);
+		return {};
+	},
+	"workspace.git.compare.commits.request": async (_ws, f) => ({
+		files: await gitService.compareCommits(f.root, f.from, f.to),
+	}),
+	"workspace.git.compare.file_versions.request": (_ws, f) => {
+		assertRelativePathInside(f.root, f.path);
+		return gitService.compareFileVersions(f.root, f.from, f.to, f.path);
+	},
+	"workspace.git.commit.amend_message.request": async (_ws, f) => {
+		await gitService.amendCommitMessage(f.root, f.message);
+		return {};
+	},
+	"workspace.git.commit.drop.request": async (_ws, f) => {
+		await gitService.dropCommit(f.root, f.sha);
+		return {};
+	},
+	"workspace.git.rebase.onto.request": async (_ws, f) => {
+		await gitService.rebaseOnto(f.root, f.sha);
+		return {};
+	},
+	"workspace.git.pull.request": async (_ws, f) => {
+		await gitService.pull(f.root, f.remoteName, f.branchName);
+		return {};
+	},
+	"workspace.git.stash.push.request": async (_ws, f) => {
+		await gitService.stashPush(f.root, f.message, f.includeUntracked);
+		return {};
+	},
+	"workspace.git.reset_uncommitted.request": async (_ws, f) => {
+		await gitService.resetUncommitted(f.root, f.mode);
+		return {};
+	},
+	"workspace.git.clean_untracked.request": async (_ws, f) => {
+		await gitService.cleanUntracked(f.root, f.directories);
+		return {};
+	},
+	"workspace.meta.list.request": async (_ws, f) => ({ entries: await getMetaStore().list(f.root) }),
+	"workspace.meta.update.request": async (_ws, f) => {
+		const entry = await getMetaStore().update(f.root, f.sessionPath, f.patch);
+		broadcastWorkspaceEvent({
+			type: "workspace.meta.changed.event",
+			root: normalizeMetaRoot(f.root),
+			sessionPath: f.sessionPath,
+			entry,
+		});
+		return { entry };
+	},
+	"workspace.pty.spawn.request": async (ws, f) => {
+		const result = await ptyService.spawn(ws, f.root, {
+			cols: f.cols,
+			rows: f.rows,
+			command: f.command,
+			args: f.args,
+			cwd: f.cwd,
+			env: f.env,
+			shell: f.shell,
+		});
+		// Reply before activating so the client has the slot before output flows.
+		sendResponse(ws, f, result);
+		ptyService.activate(ws, result.ptyId);
+		return null;
+	},
+	"workspace.pty.resize.request": (ws, f) => {
+		ptyService.resize(ws, f.ptyId, f.cols, f.rows);
+		return {};
+	},
+	"workspace.pty.kill.request": (ws, f) => {
+		ptyService.kill(ws, f.ptyId);
+		return {};
+	},
+	"workspace.tasks.list.request": (_ws, f) => tasksService.list(f.root),
+	"workspace.lsp.sync.request": (_ws, f) => lspService.sync(f.root, f.path, f.content),
+	"workspace.lsp.rpc.request": (_ws, f) => lspService.rpc(f.root, f.path, f.method, f.params),
+	"workspace.lsp.diagnostics.request": (_ws, f) => lspService.diagnostics(f.root, f.path),
+	"workspace.settings.get.request": () => settingsService.model(),
+	"workspace.settings.set.request": (_ws, f) => settingsService.set(f.path, f.value),
+	"workspace.search.grep.request": (_ws, f) => searchService.search(f.root, f.query, f.options),
+};
+
 async function routeWorkspaceRequest(ws: WorkspaceSocket, frame: WorkspaceRequest): Promise<object | null> {
-	switch (frame.type) {
-		case "workspace.hello.request":
-			return { serverVersion: VERSION, features: HELLO_FEATURES };
-		case "workspace.fs.list.request":
-			return { entries: await fsService.list(frame.root, frame.path, frame.showHidden) };
-		case "workspace.fs.read.request":
-			return await fsService.read(frame.root, frame.path);
-		case "workspace.fs.write.request":
-			return await fsService.write(frame.root, frame.path, frame.content, frame.ifMtime);
-		case "workspace.fs.read_media.request":
-			return await fsService.readMedia(frame.root, frame.path);
-		case "workspace.fs.fuzzy.request":
-			return { matches: await fsService.fuzzy(frame.root, frame.query, frame.limit) };
-		case "workspace.fs.watch.subscribe.request": {
-			const socketSubscriptions = subscriptions.get(ws);
-			if (!socketSubscriptions) throw new Error("workspace socket is not open");
-			const subscriptionId = crypto.randomUUID();
-			const watcher = watchWorkspace(frame.root, event => {
-				ws.send(JSON.stringify({ type: "workspace.fs.watch.event", subscriptionId, ...event }));
-			});
-			socketSubscriptions.set(subscriptionId, watcher);
-			return { subscriptionId };
-		}
-		case "workspace.fs.watch.unsubscribe.request": {
-			const watcher = subscriptions.get(ws)?.get(frame.subscriptionId);
-			watcher?.close();
-			subscriptions.get(ws)?.delete(frame.subscriptionId);
-			return {};
-		}
-		case "workspace.git.status.request":
-			return await gitService.status(frame.root);
-		case "workspace.git.diff.request":
-			assertRelativePathInside(frame.root, frame.path);
-			return { diff: await gitService.diff(frame.root, frame.mode, frame.path) };
-		case "workspace.git.diff_stat.request":
-			return { files: await gitService.diffStat(frame.root, frame.mode) };
-		case "workspace.git.file_versions.request":
-			assertRelativePathInside(frame.root, frame.path);
-			return await gitService.fileVersions(frame.root, frame.mode, frame.path);
-		case "workspace.git.log.request":
-			return { commits: await gitService.log(frame.root, frame.options) };
-		case "workspace.git.refs.request":
-			return await gitService.refs(frame.root);
-		case "workspace.git.commit_files.request": {
-			const [files, body] = await Promise.all([
-				gitService.commitFiles(frame.root, frame.sha),
-				gitService.commitBody(frame.root, frame.sha),
-			]);
-			return { files, body };
-		}
-		case "workspace.git.commit_file_versions.request":
-			assertRelativePathInside(frame.root, frame.path);
-			return await gitService.commitFileVersions(frame.root, frame.sha, frame.path);
-		case "workspace.git.fetch.request":
-			await gitService.fetch(frame.root);
-			return {};
-		case "workspace.git.ahead_behind.request":
-			return { aheadBehind: await gitService.aheadBehind(frame.root) };
-		case "workspace.git.checkout.commit.request":
-			await gitService.checkoutCommit(frame.root, frame.sha);
-			return {};
-		case "workspace.git.checkout.branch.request":
-			await gitService.checkoutBranch(frame.root, frame.name);
-			return {};
-		case "workspace.git.checkout.remote_branch.request":
-			await gitService.checkoutRemoteBranch(frame.root, frame.remoteName, frame.branchName);
-			return {};
-		case "workspace.git.branch.create.request":
-			await gitService.createBranch(frame.root, frame.name, frame.at, frame.checkout);
-			return {};
-		case "workspace.git.branch.rename.request":
-			await gitService.renameBranch(frame.root, frame.oldName, frame.newName);
-			return {};
-		case "workspace.git.branch.delete.request":
-			await gitService.deleteBranch(frame.root, frame.name, frame.force);
-			return {};
-		case "workspace.git.branch.delete_remote.request":
-			await gitService.deleteRemoteBranch(frame.root, frame.remoteName, frame.branchName);
-			return {};
-		case "workspace.git.tag.create.request":
-			await gitService.createTag(frame.root, frame.name, frame.at, frame.message);
-			return {};
-		case "workspace.git.tag.delete.request":
-			await gitService.deleteTag(frame.root, frame.name);
-			return {};
-		case "workspace.git.merge.request":
-			await gitService.merge(frame.root, frame.ref, frame.noFf);
-			return {};
-		case "workspace.git.cherry_pick.request":
-			await gitService.cherryPick(frame.root, frame.sha, frame.mainline);
-			return {};
-		case "workspace.git.revert.request":
-			await gitService.revertCommit(frame.root, frame.sha, frame.mainline);
-			return {};
-		case "workspace.git.reset.request":
-			await gitService.resetTo(frame.root, frame.sha, frame.mode);
-			return {};
-		case "workspace.git.compare.commits.request":
-			return { files: await gitService.compareCommits(frame.root, frame.from, frame.to) };
-		case "workspace.git.compare.file_versions.request":
-			assertRelativePathInside(frame.root, frame.path);
-			return await gitService.compareFileVersions(frame.root, frame.from, frame.to, frame.path);
-		case "workspace.git.commit.amend_message.request":
-			await gitService.amendCommitMessage(frame.root, frame.message);
-			return {};
-		case "workspace.git.commit.drop.request":
-			await gitService.dropCommit(frame.root, frame.sha);
-			return {};
-		case "workspace.git.rebase.onto.request":
-			await gitService.rebaseOnto(frame.root, frame.sha);
-			return {};
-		case "workspace.git.pull.request":
-			await gitService.pull(frame.root, frame.remoteName, frame.branchName);
-			return {};
-		case "workspace.git.stash.push.request":
-			await gitService.stashPush(frame.root, frame.message, frame.includeUntracked);
-			return {};
-		case "workspace.git.reset_uncommitted.request":
-			await gitService.resetUncommitted(frame.root, frame.mode);
-			return {};
-		case "workspace.git.clean_untracked.request":
-			await gitService.cleanUntracked(frame.root, frame.directories);
-			return {};
-		case "workspace.meta.list.request":
-			return { entries: await getMetaStore().list(frame.root) };
-		case "workspace.meta.update.request": {
-			const entry = await getMetaStore().update(frame.root, frame.sessionPath, frame.patch);
-			broadcastWorkspaceEvent({
-				type: "workspace.meta.changed.event",
-				root: normalizeMetaRoot(frame.root),
-				sessionPath: frame.sessionPath,
-				entry,
-			});
-			return { entry };
-		}
-		case "workspace.pty.spawn.request": {
-			const result = await ptyService.spawn(ws, frame.root, {
-				cols: frame.cols,
-				rows: frame.rows,
-				command: frame.command,
-				args: frame.args,
-				cwd: frame.cwd,
-				env: frame.env,
-				shell: frame.shell,
-			});
-			sendResponse(ws, frame, result);
-			ptyService.activate(ws, result.ptyId);
-			return null;
-		}
-		case "workspace.pty.resize.request":
-			ptyService.resize(ws, frame.ptyId, frame.cols, frame.rows);
-			return {};
-		case "workspace.pty.kill.request":
-			ptyService.kill(ws, frame.ptyId);
-			return {};
-		case "workspace.tasks.list.request":
-			return await tasksService.list(frame.root);
-		case "workspace.lsp.sync.request":
-			return await lspService.sync(frame.root, frame.path, frame.content);
-		case "workspace.lsp.rpc.request":
-			return await lspService.rpc(frame.root, frame.path, frame.method, frame.params);
-		case "workspace.lsp.diagnostics.request":
-			return await lspService.diagnostics(frame.root, frame.path);
-		case "workspace.settings.get.request":
-			return await settingsService.model();
-		case "workspace.settings.set.request":
-			return await settingsService.set(frame.path, frame.value);
-		case "workspace.search.grep.request":
-			return await searchService.search(frame.root, frame.query, frame.options);
-		default:
-			return null;
-	}
+	const handler = requestHandlers[frame.type] as (
+		ws: WorkspaceSocket,
+		frame: WorkspaceRequest,
+	) => Promise<object | null> | object | null;
+	return handler(ws, frame);
 }
 
 function broadcastWorkspaceEvent(event: Record<string, unknown>): void {
