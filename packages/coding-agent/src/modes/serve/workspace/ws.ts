@@ -260,6 +260,36 @@ const requestHandlers: { [K in WorkspaceRequestType]: RequestHandler<K> } = {
 		await gitService.cleanUntracked(f.root, f.directories);
 		return {};
 	},
+	"workspace.git.repos.request": async (_ws, f) => ({ repos: await gitService.listRepos(f.root) }),
+	"workspace.git.stash.list.request": async (_ws, f) => ({ stashes: await gitService.stashList(f.root) }),
+	"workspace.git.stash.apply.request": async (_ws, f) => {
+		await gitService.stashApply(f.root, f.index);
+		return {};
+	},
+	"workspace.git.stash.pop.request": async (_ws, f) => {
+		await gitService.stashPop(f.root, f.index);
+		return {};
+	},
+	"workspace.git.stash.drop.request": async (_ws, f) => {
+		await gitService.stashDrop(f.root, f.index);
+		return {};
+	},
+	"workspace.git.push.request": async (_ws, f) => {
+		await gitService.push(f.root, f.remote, f.branch, f.setUpstream, f.force);
+		return {};
+	},
+	"workspace.git.squash.request": async (_ws, f) => {
+		await gitService.squashCommits(f.root, f.commits, f.message);
+		return {};
+	},
+	"workspace.git.drop_commits.request": async (_ws, f) => {
+		await gitService.dropCommits(f.root, f.commits);
+		return {};
+	},
+	"workspace.git.archive.request": async (_ws, f) => {
+		await gitService.archiveCommit(f.root, f.treeish, f.output, f.format);
+		return {};
+	},
 	"workspace.meta.list.request": async (_ws, f) => ({ entries: await getMetaStore().list(f.root) }),
 	"workspace.meta.update.request": async (_ws, f) => {
 		const entry = await getMetaStore().update(f.root, f.sessionPath, f.patch);

@@ -9,6 +9,7 @@
 import { execFile } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as os from "node:os";
 import { promisify } from "node:util";
 import { imageMimeForPath } from "./media";
 
@@ -523,4 +524,272 @@ export async function fileVersions(cwd: string, mode: GitDiffMode, relPath: stri
 		// Deleted or unreadable in the working tree.
 	}
 	return { original, modified };
+}
+
+/** One entry from `git stash list`. */
+export interface GitStashEntry {
+	index: number;
+	hash: string;
+	message: string;
+	branch: string | null;
+	date: number;
+}
+
+/** A discovered git repository: absolute path plus its directory name. */
+export interface GitRepo {
+	path: string;
+	name: string;
+}
+
+const REPO_SCAN_MAX_DEPTH = 4;
+const REPO_SCAN_SKIP = new Set([
+	"node_modules",
+	".git",
+	"dist",
+	"out",
+	"build",
+	"target",
+	".cache",
+	"vendor",
+	".next",
+	"coverage",
+	"tmp",
+	".turbo",
+	".venv",
+]);
+
+/** Discover git repositories at and beneath a root (bounded, ignore-aware scan). */
+export async function listRepos(root: string): Promise<GitRepo[]> {
+	const found = new Map<string, string>();
+	const isRepo = async (dir: string): Promise<boolean> => {
+		try {
+			await fs.access(path.join(dir, ".git"));
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	const walk = async (dir: string, depth: number): Promise<void> => {
+		if (await isRepo(dir)) found.set(dir, path.basename(dir));
+		if (depth >= REPO_SCAN_MAX_DEPTH) return;
+		const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+		await Promise.all(
+			entries
+				.filter(entry => entry.isDirectory() && !entry.name.startsWith(".") && !REPO_SCAN_SKIP.has(entry.name))
+				.map(entry => walk(path.join(dir, entry.name), depth + 1)),
+		);
+	};
+	await walk(root, 0);
+	return [...found]
+		.map(([repoPath, name]) => ({ path: repoPath, name }))
+		.sort((left, right) => {
+			if (left.path === root) return -1;
+			if (right.path === root) return 1;
+			return left.name.localeCompare(right.name);
+		});
+}
+
+const STASH_FIELD = "\x1f";
+
+/** Parse `git stash list` into structured entries (empty when none / not a repo). */
+export async function stashList(cwd: string): Promise<GitStashEntry[]> {
+	const raw = await tryGit(cwd, [
+		"stash",
+		"list",
+		"-z",
+		`--format=%gd${STASH_FIELD}%H${STASH_FIELD}%ct${STASH_FIELD}%gs`,
+	]);
+	const entries: GitStashEntry[] = [];
+	for (const record of raw.split("\0")) {
+		if (!record) continue;
+		const [selector = "", hash = "", epoch = "", subject = ""] = record.split(STASH_FIELD);
+		const indexMatch = /stash@\{(\d+)\}/.exec(selector);
+		const branchMatch = /^(?:WIP on|On) ([^:]+):/.exec(subject);
+		entries.push({
+			index: indexMatch ? Number(indexMatch[1]) : entries.length,
+			hash,
+			message: subject,
+			branch: branchMatch ? branchMatch[1] : null,
+			date: Number(epoch) * 1000,
+		});
+	}
+	return entries;
+}
+
+/** Restore a stash entry, keeping it in the stash list. */
+export async function stashApply(cwd: string, index: number): Promise<void> {
+	await git(cwd, ["stash", "apply", `stash@{${index}}`]);
+}
+
+/** Restore a stash entry and remove it from the stash list. */
+export async function stashPop(cwd: string, index: number): Promise<void> {
+	await git(cwd, ["stash", "pop", `stash@{${index}}`]);
+}
+
+/** Discard a stash entry without restoring it. */
+export async function stashDrop(cwd: string, index: number): Promise<void> {
+	await git(cwd, ["stash", "drop", `stash@{${index}}`]);
+}
+
+/** Push one branch to a remote; force uses --force-with-lease for safety. */
+export async function push(
+	cwd: string,
+	remote: string,
+	branch: string,
+	setUpstream: boolean,
+	force: boolean,
+): Promise<void> {
+	const args = ["push"];
+	if (force) args.push("--force-with-lease");
+	if (setUpstream) args.push("--set-upstream");
+	args.push(remote, branch);
+	await git(cwd, args, NETWORK_TIMEOUT_MS);
+}
+
+/** Write a git archive of a tree-ish to a file in zip or gzipped-tar format. */
+export async function archiveCommit(
+	cwd: string,
+	treeish: string,
+	output: string,
+	format: "zip" | "tar.gz",
+): Promise<void> {
+	await git(cwd, ["archive", `--format=${format}`, "--output", output, treeish]);
+}
+
+function shellQuote(value: string): string {
+	return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Squash a contiguous run of commits into their oldest via a scripted
+ * interactive rebase: selected commits above the oldest become `fixup`, folding
+ * their changes in while keeping the oldest's message. A supplied `message`
+ * rewords the resulting commit. Commits may arrive in any order but must form an
+ * unbroken chain on the current branch; a failed rebase is aborted so the work
+ * tree is never left mid-rebase.
+ */
+export async function squashCommits(cwd: string, commits: string[], message?: string): Promise<void> {
+	if (commits.length < 2) throw new Error("Select at least two commits to squash");
+	const resolved = await Promise.all(commits.map(commit => git(cwd, ["rev-parse", commit]).then(out => out.trim())));
+	const selected = new Set(resolved);
+	const history = (await git(cwd, ["rev-list", "--topo-order", "HEAD"]))
+		.split("\n")
+		.map(line => line.trim())
+		.filter(Boolean);
+	const positions = resolved.map(hash => history.indexOf(hash));
+	if (positions.some(pos => pos < 0)) throw new Error("All selected commits must be on the current branch");
+	const newestPos = Math.min(...positions);
+	const oldestPos = Math.max(...positions);
+	if (oldestPos - newestPos + 1 !== selected.size) throw new Error("Selected commits must be contiguous");
+	const oldest = history[oldestPos];
+	const hasParent = oldestPos + 1 < history.length;
+	const fixups = history.slice(newestPos, oldestPos);
+	const wantsReword = message !== undefined && message.trim().length > 0;
+	const scriptDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-squash-"));
+	const sequencePath = path.join(scriptDir, "sequence.cjs");
+	const editorPath = path.join(scriptDir, "editor.cjs");
+	await fs.writeFile(
+		sequencePath,
+		[
+			'const fs = require("node:fs");',
+			"const file = process.argv[2];",
+			'const fixups = (process.env.OMP_SQUASH_FIXUPS || "").split(",").filter(Boolean);',
+			'const reword = (process.env.OMP_SQUASH_REWORD || "").split(",").filter(Boolean);',
+			'const lines = fs.readFileSync(file, "utf8").split("\\n").map(line => {',
+			"\tconst match = /^pick (\\S+)/.exec(line);",
+			"\tif (!match) return line;",
+			'\tif (fixups.some(hash => hash.startsWith(match[1]))) return line.replace(/^pick /, "fixup ");',
+			'\tif (reword.some(hash => hash.startsWith(match[1]))) return line.replace(/^pick /, "reword ");',
+			"\treturn line;",
+			"});",
+			'fs.writeFileSync(file, lines.join("\\n"));',
+		].join("\n"),
+	);
+	await fs.writeFile(
+		editorPath,
+		'require("node:fs").writeFileSync(process.argv[2], process.env.OMP_SQUASH_MESSAGE || "");\n',
+	);
+	const runtime = shellQuote(process.execPath);
+	await runRebaseWithScript(
+		cwd,
+		hasParent ? ["rebase", "-i", `${oldest}^`] : ["rebase", "-i", "--root"],
+		{
+			...process.env,
+			GIT_SEQUENCE_EDITOR: `${runtime} ${shellQuote(sequencePath)}`,
+			GIT_EDITOR: wantsReword ? `${runtime} ${shellQuote(editorPath)}` : "true",
+			OMP_SQUASH_FIXUPS: fixups.join(","),
+			OMP_SQUASH_REWORD: wantsReword ? oldest : "",
+			OMP_SQUASH_MESSAGE: wantsReword ? (message ?? "") : "",
+		},
+		scriptDir,
+	);
+}
+
+/** Run a scripted interactive rebase, aborting the rebase and cleaning up on failure. */
+async function runRebaseWithScript(
+	cwd: string,
+	rebaseArgs: string[],
+	env: NodeJS.ProcessEnv,
+	scriptDir: string,
+): Promise<void> {
+	try {
+		await execFileAsync("git", rebaseArgs, { cwd, maxBuffer: MAX_GIT_BUFFER, env });
+	} catch (error) {
+		await git(cwd, ["rebase", "--abort"]).catch(() => {});
+		if (error && typeof error === "object" && "stderr" in error) {
+			const stderr = error.stderr;
+			const detail = typeof stderr === "string" ? stderr : Buffer.isBuffer(stderr) ? stderr.toString() : null;
+			if (detail) throw new Error(detail);
+		}
+		throw error instanceof Error ? error : new Error(String(error));
+	} finally {
+		await fs.rm(scriptDir, { recursive: true, force: true }).catch(() => {});
+	}
+}
+
+/**
+ * Drop selected commits from the current branch via a scripted interactive
+ * rebase (each line becomes `drop`). Commits need not be contiguous; a rebase
+ * that conflicts is aborted, leaving the branch untouched.
+ */
+export async function dropCommits(cwd: string, commits: string[]): Promise<void> {
+	if (commits.length === 0) throw new Error("Select at least one commit to drop");
+	const resolved = await Promise.all(commits.map(commit => git(cwd, ["rev-parse", commit]).then(out => out.trim())));
+	const history = (await git(cwd, ["rev-list", "--topo-order", "HEAD"]))
+		.split("\n")
+		.map(line => line.trim())
+		.filter(Boolean);
+	const positions = resolved.map(hash => history.indexOf(hash));
+	if (positions.some(pos => pos < 0)) throw new Error("All selected commits must be on the current branch");
+	const oldestPos = Math.max(...positions);
+	const oldest = history[oldestPos];
+	const hasParent = oldestPos + 1 < history.length;
+	const scriptDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-drop-"));
+	const sequencePath = path.join(scriptDir, "sequence.cjs");
+	await fs.writeFile(
+		sequencePath,
+		[
+			'const fs = require("node:fs");',
+			"const file = process.argv[2];",
+			'const drops = (process.env.OMP_DROP_COMMITS || "").split(",").filter(Boolean);',
+			'const lines = fs.readFileSync(file, "utf8").split("\\n").map(line => {',
+			"\tconst match = /^pick (\\S+)/.exec(line);",
+			'\tif (match && drops.some(hash => hash.startsWith(match[1]))) return line.replace(/^pick /, "drop ");',
+			"\treturn line;",
+			"});",
+			'fs.writeFileSync(file, lines.join("\\n"));',
+		].join("\n"),
+	);
+	const runtime = shellQuote(process.execPath);
+	await runRebaseWithScript(
+		cwd,
+		hasParent ? ["rebase", "-i", `${oldest}^`] : ["rebase", "-i", "--root"],
+		{
+			...process.env,
+			GIT_SEQUENCE_EDITOR: `${runtime} ${shellQuote(sequencePath)}`,
+			GIT_EDITOR: "true",
+			OMP_DROP_COMMITS: resolved.join(","),
+		},
+		scriptDir,
+	);
 }
