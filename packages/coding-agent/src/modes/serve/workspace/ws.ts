@@ -15,6 +15,7 @@ import { normalizeMetaRoot, WorkspaceMetaStore, workspaceMetaPath } from "./meta
 import { PathEscapeError, resolveInside } from "./paths";
 import * as ptyService from "./pty-service";
 import * as searchService from "./search-service";
+import * as settingsService from "./settings-service";
 import * as tasksService from "./tasks-service";
 import { type WorkspaceWatcher, watchWorkspace } from "./watcher";
 
@@ -30,6 +31,7 @@ const HELLO_FEATURES = [
 	WORKSPACE_FEATURES.pty,
 	WORKSPACE_FEATURES.tasks,
 	WORKSPACE_FEATURES.lsp,
+	WORKSPACE_FEATURES.settings,
 ];
 
 const sockets = new Set<WorkspaceSocket>();
@@ -94,6 +96,9 @@ function defaultResultFields(requestType: string): Record<string, unknown> {
 			return { results: [] };
 		case "workspace.lsp.diagnostics.request":
 			return { diagnostics: [] };
+		case "workspace.settings.get.request":
+		case "workspace.settings.set.request":
+			return { tabs: [], settings: [] };
 		case "workspace.search.grep.request":
 			return { matches: [], totalMatches: 0, filesWithMatches: 0, limitReached: false };
 		default:
@@ -333,6 +338,10 @@ async function routeWorkspaceRequest(ws: WorkspaceSocket, frame: WorkspaceReques
 			return await lspService.rpc(frame.root, frame.path, frame.method, frame.params);
 		case "workspace.lsp.diagnostics.request":
 			return await lspService.diagnostics(frame.root, frame.path);
+		case "workspace.settings.get.request":
+			return await settingsService.model();
+		case "workspace.settings.set.request":
+			return await settingsService.set(frame.path, frame.value);
 		case "workspace.search.grep.request":
 			return await searchService.search(frame.root, frame.query, frame.options);
 		default:

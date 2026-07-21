@@ -190,7 +190,17 @@ describe("workspace websocket dispatcher", () => {
 		try {
 			const hello = await rpc(probe, "workspace.hello.request", { clientName: "test", clientVersion: "1" });
 			expect(hello.error).toBeNull();
-			expect(hello.features).toEqual(["fs", "git", "search", "git_graph", "meta", "pty", "tasks", "lsp"]);
+			expect(hello.features).toEqual([
+				"fs",
+				"git",
+				"search",
+				"git_graph",
+				"meta",
+				"pty",
+				"tasks",
+				"lsp",
+				"settings",
+			]);
 			expect(typeof hello.serverVersion).toBe("string");
 
 			const listed = await rpc(probe, "workspace.fs.list.request", { root: project, path: "", showHidden: true });
@@ -250,7 +260,8 @@ describe("workspace websocket dispatcher", () => {
 				params: {},
 			});
 			expect(disallowed.errorCode).toBe("invalid_request");
-			expect(disallowed.results).toEqual([]);
+			// Error frames carry only { requestId, error, errorCode } — no result-shape defaults.
+			expect(disallowed.results).toBeUndefined();
 
 			const notification = await rpc(probe, "workspace.lsp.rpc.request", {
 				root: project,
@@ -259,14 +270,14 @@ describe("workspace websocket dispatcher", () => {
 				params: {},
 			});
 			expect(notification.errorCode).toBe("invalid_request");
-			expect(notification.results).toEqual([]);
+			expect(notification.results).toBeUndefined();
 
 			const escaped = await rpc(probe, "workspace.lsp.sync.request", {
 				root: project,
 				path: "../outside",
 			});
 			expect(escaped.errorCode).toBe("path_escape");
-			expect(escaped.servers).toEqual([]);
+			expect(escaped.servers).toBeUndefined();
 		} finally {
 			probe.ws.close();
 		}
