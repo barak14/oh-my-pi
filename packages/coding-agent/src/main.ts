@@ -36,6 +36,7 @@ import { ModelRegistry } from "./config/model-registry";
 import {
 	DEFAULT_PREWALK_TARGET,
 	expandRoleAlias,
+	filterAvailableModelsByEnabledPatterns,
 	getModelMatchPreferences,
 	resolveCliModel,
 	resolveModelRoleValue,
@@ -1805,6 +1806,15 @@ export async function runRootCommand(
 				port: parsedArgs.port ?? 1357,
 				host: parsedArgs.host ?? "127.0.0.1",
 				token: parsedArgs.noAuth ? null : (parsedArgs.token ?? crypto.randomUUID()),
+				// Serve-level /api/models: the same catalog the per-session RPC
+				// advertises, for pre-session UI (e.g. the desktop launcher). Uses
+				// the global settings scope, mirroring AgentSession.getAvailableModels.
+				listModels: () => {
+					const available = modelRegistry.getAvailable();
+					const patterns = settingsInstance.get("enabledModels");
+					if (!patterns || patterns.length === 0) return available;
+					return filterAvailableModelsByEnabledPatterns(available, patterns, settingsInstance);
+				},
 				// Serve-level /api/usage: same per-credential aggregate the TUI
 				// statusline uses, with the AgentSession.fetchUsageReports baseUrl
 				// resolution mirrored (antigravity endpoint mode from settings).

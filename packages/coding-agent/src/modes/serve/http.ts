@@ -8,7 +8,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getCostDashboardStats, getDashboardStats, getModelDashboardStats, syncAllSessions } from "@oh-my-pi/omp-stats";
-import type { UsageReport } from "@oh-my-pi/pi-ai";
+import type { Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { isEnoent, isRecord, VERSION } from "@oh-my-pi/pi-utils";
 import type { SessionInfo, SessionStatus } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
@@ -23,6 +23,12 @@ export interface ServeApiContext {
 	 * returns an empty report list rather than erroring.
 	 */
 	fetchUsageReports?: (signal?: AbortSignal) => Promise<UsageReport[] | null>;
+	/**
+	 * Global model catalog (same shape the per-session `get_available_models`
+	 * RPC advertises), for clients that need a model list before any live
+	 * session exists. Absent in tests → `/api/models` returns an empty list.
+	 */
+	listModels?: () => Model[];
 }
 
 /**
@@ -144,6 +150,10 @@ export async function handleApi(req: Request, url: URL, ctx: ServeApiContext): P
 
 	if (pathname === "/api/health" && req.method === "GET") {
 		return Response.json({ ok: true, version: VERSION });
+	}
+
+	if (pathname === "/api/models" && req.method === "GET") {
+		return Response.json({ models: ctx.listModels?.() ?? [] });
 	}
 
 	if (pathname === "/api/usage" && req.method === "GET") {

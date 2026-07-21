@@ -14,6 +14,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ServeSessionFactory } from "@oh-my-pi/pi-coding-agent/main";
@@ -183,7 +184,12 @@ describe("serve mode", () => {
 			return { session: result.session, setToolUIContext: result.setToolUIContext, eventBus: result.eventBus };
 		};
 
-		handle = await startServeServer(factory, { port: 0, host: "127.0.0.1", token: TOKEN });
+		handle = await startServeServer(factory, {
+			port: 0,
+			host: "127.0.0.1",
+			token: TOKEN,
+			listModels: () => [{ id: "fake-model", name: "Fake Model", provider: "fake-provider" } as Model],
+		});
 		baseUrl = `http://127.0.0.1:${handle.port}`;
 	});
 
@@ -206,6 +212,17 @@ describe("serve mode", () => {
 		const body = asRecord(await withToken.json(), "health body");
 		expect(body.ok).toBe(true);
 		expect(typeof body.version).toBe("string");
+	});
+
+	it("serves the wired model catalog on /api/models", async () => {
+		const response = await api("/api/models");
+		expect(response.status).toBe(200);
+		const body = asRecord(await response.json(), "models body");
+		const models = asArray(body.models, "models").map(entry => asRecord(entry, "model"));
+		expect(models).toHaveLength(1);
+		expect(models[0].id).toBe("fake-model");
+		expect(models[0].name).toBe("Fake Model");
+		expect(models[0].provider).toBe("fake-provider");
 	});
 
 	it("runs the live session lifecycle over REST + WebSocket", async () => {

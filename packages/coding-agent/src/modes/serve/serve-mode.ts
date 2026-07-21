@@ -7,7 +7,7 @@
  * served statically (`static-assets.ts`).
  */
 import { timingSafeEqual } from "node:crypto";
-import type { UsageReport } from "@oh-my-pi/pi-ai";
+import type { Model, UsageReport } from "@oh-my-pi/pi-ai";
 import type { Server } from "bun";
 import type { ServeSessionFactory } from "../../main";
 import { handleApi } from "./http";
@@ -22,6 +22,8 @@ export interface ServeOptions {
 	token: string | null;
 	/** Per-credential usage/quota fetch for `/api/usage`; wired from the CLI's AuthStorage. */
 	fetchUsageReports?: (signal?: AbortSignal) => Promise<UsageReport[] | null>;
+	/** Global model catalog for `/api/models` (pre-session UI); wired from the CLI's ModelRegistry. */
+	listModels?: () => Model[];
 }
 
 export interface ServeServerHandle {
@@ -105,7 +107,11 @@ export async function startServeServer(
 			}
 
 			try {
-				return await handleApi(req, url, { registry, fetchUsageReports: options.fetchUsageReports });
+				return await handleApi(req, url, {
+					registry,
+					fetchUsageReports: options.fetchUsageReports,
+					listModels: options.listModels,
+				});
 			} catch (err) {
 				return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 500 });
 			}
