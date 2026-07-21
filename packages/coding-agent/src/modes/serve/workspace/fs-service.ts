@@ -23,6 +23,7 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { imageMimeForPath } from "./media";
 import { resolveInside } from "./paths";
+import { getExcludes, makeExcluder } from "./vscode-excludes";
 
 /** Truncation guard: files larger than this are returned partial. */
 export const MAX_READ_BYTES = 2_000_000;
@@ -108,7 +109,9 @@ function fileTypeToKind(fileType: FileType): FsEntryKind {
 /**
  * One directory level, directories first then files, each alphabetical. Backed
  * by the native workspace scan: gitignore-aware, with `.git`/`node_modules` and
- * build outputs (`dist`/`build`/`.next`) never listed. Dotfiles listed when `showHidden`.
+ * build outputs (`dist`/`build`/`.next`) never listed. Dotfiles listed when
+ * `showHidden`. VS Code `files.exclude` globs are always applied (they hide
+ * project files by intent, independent of the dotfile toggle).
  */
 export async function list(root: string, relative: string, showHidden = true): Promise<FsEntry[]> {
 	const dir = resolveInside(root, relative || ".");
@@ -128,7 +131,9 @@ export async function list(root: string, relative: string, showHidden = true): P
 		}
 		return a.name.localeCompare(b.name);
 	});
-	return mapped;
+	const excluder = makeExcluder((await getExcludes(root)).files);
+	const base = relative && relative !== "." ? relative : "";
+	return mapped.filter(entry => !excluder(base ? `${base}/${entry.name}` : entry.name));
 }
 
 /** Read a file as UTF-8, capped at {@link MAX_READ_BYTES}, with its mtime. */
@@ -180,7 +185,8 @@ export async function write(root: string, relative: string, content: string, ifM
 
 /**
  * Flat, forward-slashed relative file list for fuzzy open. A gitignore-aware
- * native workspace scan; `.git`/`node_modules` and build outputs are excluded.
+ * native workspace scan; `.git`/`node_modules` and build outputs are excluded,
+ * plus VS Code `files.exclude` globs.
  */
 export async function index(root: string): Promise<string[]> {
 	const scanRoot = path.resolve(root);
@@ -190,8 +196,9 @@ export async function index(root: string): Promise<string[]> {
 		hidden: true,
 		gitignore: true,
 	});
+	const excluder = makeExcluder((await getExcludes(root)).files);
 	return entries
-		.filter((entry: GlobMatch) => entry.fileType === FileType.File)
+		.filter((entry: GlobMatch) => entry.fileType === FileType.File && !excluder(entry.path))
 		.map((entry: GlobMatch) => entry.path)
 		.sort();
 }
@@ -199,23 +206,29 @@ export async function index(root: string): Promise<string[]> {
 /**
  * Ranked fuzzy file-path search for the command palette and `@`-mentions. The
  * native matcher walks and scores in one pass; the walk is cached (invalidated
- * on writes and watch events) so interactive typing reuses it.
+ * on writes and watch events) so interactive typing reuses it. VS Code
+ * `files.exclude` matches are dropped; the native cap is widened first so the
+ * post-filter still returns a full page.
  */
 export async function fuzzy(root: string, query: string, maxResults = FUZZY_MAX_RESULTS): Promise<FuzzyMatch[]> {
 	const scanRoot = path.resolve(root);
+	const excluder = makeExcluder((await getExcludes(root)).files);
 	const { matches } = await fuzzyFind({
 		query,
 		path: scanRoot,
 		hidden: true,
 		gitignore: true,
 		cache: true,
-		maxResults,
+		maxResults: Math.min(maxResults * 4, 1000),
 	});
-	return matches.map(
-		(match: FuzzyFindMatch): FuzzyMatch => ({
-			path: match.path,
-			isDirectory: match.isDirectory,
-			score: match.score,
-		}),
-	);
+	return matches
+		.filter((match: FuzzyFindMatch) => !excluder(match.path))
+		.slice(0, maxResults)
+		.map(
+			(match: FuzzyFindMatch): FuzzyMatch => ({
+				path: match.path,
+				isDirectory: match.isDirectory,
+				score: match.score,
+			}),
+		);
 }

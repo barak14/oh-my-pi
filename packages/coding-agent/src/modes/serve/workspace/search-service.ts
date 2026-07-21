@@ -10,6 +10,7 @@
  */
 import * as path from "node:path";
 import { GrepOutputMode, grep } from "@oh-my-pi/pi-natives";
+import { getExcludes, makeExcluder } from "./vscode-excludes";
 
 /** Global cap on returned matches; keeps a broad query from flooding the UI. */
 const DEFAULT_MAX_COUNT = 1000;
@@ -69,15 +70,19 @@ export async function search(root: string, query: string, options: SearchOptions
 		maxCount: options.maxCount ?? DEFAULT_MAX_COUNT,
 		maxColumns: options.maxColumns ?? DEFAULT_MAX_COLUMNS,
 	});
-	return {
-		matches: result.matches.map(match => ({
+	const excluder = makeExcluder((await getExcludes(root)).search);
+	const matches = result.matches
+		.filter(match => !excluder(match.path))
+		.map(match => ({
 			path: match.path,
 			lineNumber: match.lineNumber,
 			line: match.line,
 			truncated: match.truncated ?? false,
-		})),
-		totalMatches: result.totalMatches,
-		filesWithMatches: result.filesWithMatches,
+		}));
+	return {
+		matches,
+		totalMatches: matches.length,
+		filesWithMatches: new Set(matches.map(match => match.path)).size,
 		limitReached: result.limitReached ?? false,
 	};
 }
