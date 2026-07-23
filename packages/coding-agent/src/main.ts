@@ -1820,6 +1820,16 @@ export async function runRootCommand(
 				// resolution mirrored (antigravity endpoint mode from settings).
 				fetchUsageReports: async signal => {
 					if (!authStorage.fetchUsageReports) return null;
+					// The serve daemon is long-lived while logins happen in sibling
+					// processes (TUI /login writes the shared credential store), so
+					// re-read stored credentials before fanning out — otherwise an
+					// account re-authed after daemon boot never shows up in /api/usage
+					// until a restart. reload() no-ops when rows are unchanged.
+					try {
+						await authStorage.reload();
+					} catch {
+						// Best-effort: serving slightly stale accounts beats failing the poll.
+					}
 					return authStorage.fetchUsageReports({
 						baseUrlResolver: provider => {
 							if (provider === "google-antigravity") {

@@ -8,8 +8,8 @@
  */
 import { execFile } from "node:child_process";
 import * as fs from "node:fs/promises";
-import * as path from "node:path";
 import * as os from "node:os";
+import * as path from "node:path";
 import { promisify } from "node:util";
 import { imageMimeForPath } from "./media";
 
@@ -200,6 +200,12 @@ export interface GitLogOptions {
 	simplifyByDecoration?: boolean;
 	/** Include remote-tracking tips in addition to HEAD when refs are omitted. */
 	includeRemotes?: boolean;
+	/**
+	 * Add each stash's base commit (stash^1) as a traversal tip so a stash whose
+	 * base is no longer reachable from any branch still appears in the graph
+	 * (letting the client anchor the stash to it instead of orphaning it).
+	 */
+	includeStashes?: boolean;
 }
 
 /** Parse the byte-safe record format emitted by {@link log}. */
@@ -228,6 +234,16 @@ function escapeGitRegexLiteral(value: string): string {
 	return value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 }
 
+/** `stash^1` revisions for every stash entry (empty when none / not a repo). */
+async function stashBaseRevs(cwd: string): Promise<string[]> {
+	const raw = await tryGit(cwd, ["stash", "list", "--format=%H"]);
+	return raw
+		.split("\n")
+		.map(line => line.trim())
+		.filter(Boolean)
+		.map(hash => `${hash}^1`);
+}
+
 /** Read one page of commits in stable topological order for the graph view. */
 export async function log(cwd: string, options: GitLogOptions): Promise<GitLogCommit[]> {
 	const args = [
@@ -241,13 +257,20 @@ export async function log(cwd: string, options: GitLogOptions): Promise<GitLogCo
 	if (options.skip) args.push(`--skip=${options.skip}`);
 	for (const author of options.authors ?? []) args.push(`--author=${escapeGitRegexLiteral(author)}`);
 	if (options.simplifyByDecoration) args.push("--simplify-by-decoration");
+	// stash^1 for each stash entry; adding these as tips surfaces bases that no
+	// branch reaches anymore (index/untracked parents are skipped by design).
+	const stashBases = options.includeStashes ? await stashBaseRevs(cwd) : [];
 	if (options.refs !== undefined) {
 		args.push(...options.refs);
 	} else if (options.includeRemotes) {
 		// Naming HEAD explicitly preserves the no-filter traversal while adding
 		// remote tips; a revision option otherwise replaces Git's implicit HEAD.
 		args.push("HEAD", "--remotes");
+	} else if (stashBases.length > 0) {
+		// Explicit stash tips would otherwise drop Git's implicit HEAD.
+		args.push("HEAD");
 	}
+	args.push(...stashBases);
 	return parseLogRecords(await git(cwd, args));
 }
 
@@ -530,6 +553,8 @@ export async function fileVersions(cwd: string, mode: GitDiffMode, relPath: stri
 export interface GitStashEntry {
 	index: number;
 	hash: string;
+	/** Full parent hashes: [base commit, index tree, (untracked tree)]. */
+	parents: string[];
 	message: string;
 	branch: string | null;
 	date: number;
@@ -597,17 +622,18 @@ export async function stashList(cwd: string): Promise<GitStashEntry[]> {
 		"stash",
 		"list",
 		"-z",
-		`--format=%gd${STASH_FIELD}%H${STASH_FIELD}%ct${STASH_FIELD}%gs`,
+		`--format=%gd${STASH_FIELD}%H${STASH_FIELD}%ct${STASH_FIELD}%P${STASH_FIELD}%gs`,
 	]);
 	const entries: GitStashEntry[] = [];
 	for (const record of raw.split("\0")) {
 		if (!record) continue;
-		const [selector = "", hash = "", epoch = "", subject = ""] = record.split(STASH_FIELD);
+		const [selector = "", hash = "", epoch = "", parentList = "", subject = ""] = record.split(STASH_FIELD);
 		const indexMatch = /stash@\{(\d+)\}/.exec(selector);
 		const branchMatch = /^(?:WIP on|On) ([^:]+):/.exec(subject);
 		entries.push({
 			index: indexMatch ? Number(indexMatch[1]) : entries.length,
 			hash,
+			parents: parentList ? parentList.split(" ").filter(Boolean) : [],
 			message: subject,
 			branch: branchMatch ? branchMatch[1] : null,
 			date: Number(epoch) * 1000,
