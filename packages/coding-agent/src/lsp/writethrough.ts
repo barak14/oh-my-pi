@@ -2,20 +2,27 @@ import * as fs from "node:fs";
 import { isEnoent, logger, once, untilAborted } from "@oh-my-pi/pi-utils";
 import type { BunFile } from "bun";
 import { isPermissionDeniedError, writeFileWithFallback } from "../tools/file-write-fallback";
-import { FileChangeType, notifyWorkspaceWatchedFiles } from "./client";
+import { formatPathRelativeToCwd } from "../tools/path-utils";
+import { findChangedSymbols, formatChangedSymbolsSummary } from "./changed-symbols";
+import { ensureFileOpen, FileChangeType, getOrCreateClient, notifyWorkspaceWatchedFiles } from "./client";
 import { getServersForFile } from "./config";
 import {
 	captureDiagnosticVersions,
 	captureOpenFileVersions,
+	capturePreEditDiagnostics,
 	DEFERRED_DIAGNOSTICS_WAIT_TIMEOUT_MS,
 	type FileDiagnosticsResult,
 	FileFormatResult,
 	formatContent,
 	getDiagnosticsForFile,
+	type ImporterDiagnostics,
 	INLINE_DIAGNOSTICS_WAIT_TIMEOUT_MS,
 	limitDiagnosticMessages,
 	type ServerVersionMap,
 } from "./diagnostics";
+import { findTsJsImporters } from "./importer-scan";
+import type { PreEditBaseline } from "./new-only-filter";
+import { invalidateForFile } from "./protocol/indexer-cache";
 import { getConfig, notifyFileSaved, splitServers, syncFileContent } from "./servers";
 import type { ServerConfig } from "./types";
 import { summarizeDiagnosticMessages } from "./utils";
@@ -26,6 +33,14 @@ export interface WritethroughOptions {
 	enableFormat?: boolean;
 	/** Whether to get LSP diagnostics after writing */
 	enableDiagnostics?: boolean;
+	/**
+	 * Maximum time the writethrough waits for fresh diagnostics before
+	 * timing out and returning `undefined`. Default
+	 * {@link DEFAULT_WRITETHROUGH_TIMEOUT_MS}. Override at session level via
+	 * `lsp.writethroughTimeoutMs` or per-process via
+	 * `OMP_LSP_WRITETHROUGH_TIMEOUT_MS`.
+	 */
+	timeoutMs?: number;
 	/** Called when diagnostics arrive after the main timeout. */
 	onDeferredDiagnostics?: (diagnostics: FileDiagnosticsResult) => void;
 	/** Signal to cancel a pending deferred diagnostics fetch. */
@@ -34,10 +49,40 @@ export interface WritethroughOptions {
 	transformDiagnostics?: (absPath: string, result: FileDiagnosticsResult) => FileDiagnosticsResult;
 }
 
+/**
+ * Default writethrough timeout. Sized for moderate-to-large monorepos —
+ * tsserver re-analysis after a save commonly takes 10-25s in workspaces
+ * with cross-package imports. Tighten via the `lsp.writethroughTimeoutMs`
+ * setting or `OMP_LSP_WRITETHROUGH_TIMEOUT_MS` env var when interactive
+ * latency matters more than completeness.
+ */
+export const DEFAULT_WRITETHROUGH_TIMEOUT_MS = 30_000;
+
+/**
+ * Resolve the effective writethrough timeout. Precedence (highest first):
+ *   1. `OMP_LSP_WRITETHROUGH_TIMEOUT_MS` environment variable
+ *   2. `optionsTimeoutMs` (typically threaded from `lsp.writethroughTimeoutMs` setting)
+ *   3. {@link DEFAULT_WRITETHROUGH_TIMEOUT_MS}
+ *
+ * Non-positive or non-finite values fall through to the next layer.
+ */
+export function resolveWritethroughTimeoutMs(optionsTimeoutMs: number | undefined): number {
+	const envRaw = process.env.OMP_LSP_WRITETHROUGH_TIMEOUT_MS;
+	if (envRaw !== undefined && envRaw.length > 0) {
+		const parsed = Number.parseInt(envRaw, 10);
+		if (Number.isFinite(parsed) && parsed > 0) return parsed;
+	}
+	if (optionsTimeoutMs !== undefined && Number.isFinite(optionsTimeoutMs) && optionsTimeoutMs > 0) {
+		return optionsTimeoutMs;
+	}
+	return DEFAULT_WRITETHROUGH_TIMEOUT_MS;
+}
+
 /** Internal resolved form of {@link WritethroughOptions} that the writethrough machinery operates on. */
 type ResolvedWritethroughOptions = {
 	enableFormat: boolean;
 	enableDiagnostics: boolean;
+	timeoutMs: number;
 	transformDiagnostics?: (absPath: string, result: FileDiagnosticsResult) => FileDiagnosticsResult;
 };
 
@@ -104,6 +149,7 @@ function getOrCreateWritethroughBatch(id: string, options: ResolvedWritethroughO
 	if (existing) {
 		existing.options.enableFormat ||= options.enableFormat;
 		existing.options.enableDiagnostics ||= options.enableDiagnostics;
+		existing.options.timeoutMs = Math.max(existing.options.timeoutMs, options.timeoutMs);
 		existing.options.transformDiagnostics ??= options.transformDiagnostics;
 		return existing;
 	}
@@ -134,6 +180,7 @@ function mergeDiagnostics(
 ): FileDiagnosticsResult | undefined {
 	const messages: string[] = [];
 	const servers = new Set<string>();
+	const indexing = new Set<string>();
 	let hasResults = false;
 	let hasFormatter = false;
 	let formatted = false;
@@ -151,6 +198,9 @@ function mergeDiagnostics(
 		}
 		if (result.messages.length > 0) {
 			messages.push(...result.messages);
+		}
+		for (const name of result.indexing ?? []) {
+			indexing.add(name);
 		}
 		if (result.formatter !== undefined) {
 			hasFormatter = true;
@@ -181,6 +231,7 @@ function mergeDiagnostics(
 		summary,
 		errored,
 		formatter,
+		indexing: indexing.size > 0 ? Array.from(indexing) : undefined,
 	};
 }
 
@@ -190,6 +241,7 @@ async function scheduleDeferredDiagnosticsFetch(args: {
 	servers: Array<[string, ServerConfig]>;
 	minVersions: ServerVersionMap | undefined;
 	expectedDocumentVersions: ServerVersionMap | undefined;
+	preEditBaseline?: PreEditBaseline;
 	signal: AbortSignal;
 	callback: (diagnostics: FileDiagnosticsResult) => void;
 }): Promise<void> {
@@ -200,6 +252,7 @@ async function scheduleDeferredDiagnosticsFetch(args: {
 			signal: combined,
 			minVersions: args.minVersions,
 			expectedDocumentVersions: args.expectedDocumentVersions,
+			preEditBaseline: args.preEditBaseline,
 			timeoutMs: DEFERRED_DIAGNOSTICS_WAIT_TIMEOUT_MS,
 		});
 		if (args.signal.aborted || diagnostics === undefined) return;
@@ -207,6 +260,72 @@ async function scheduleDeferredDiagnosticsFetch(args: {
 	} catch {
 		// Cancelled or LSP gave up; silently discard.
 	}
+}
+
+/**
+ * Find files that import `editedFile` (TS/JS) and fetch their post-edit
+ * diagnostics in parallel. Each importer is opened in its LSP server so
+ * the server publishes its current diagnostic set; results are formatted
+ * and returned as ImporterDiagnostics entries.
+ *
+ * v1 limitation (acknowledged in FileDiagnosticsResult.importers JSDoc):
+ * importer diagnostics are NOT NEW-only filtered. The full current set
+ * surfaces. Adding a NEW filter for importers requires capturing their
+ * baselines pre-sync (see {@link capturePreEditDiagnostics}) which in turn
+ * requires discovering importers pre-sync — an expensive workspace scan
+ * we'd add only after the importer-noise tradeoff is observed in practice.
+ *
+ * Cap: max 10 importers (override via OMP_LSP_IMPORTER_FANOUT_MAX). For
+ * non-TS/JS targets, findTsJsImporters returns [] immediately.
+ */
+async function runImporterFanout(
+	editedFile: string,
+	cwd: string,
+	signal?: AbortSignal,
+): Promise<ImporterDiagnostics[]> {
+	const maxRaw = process.env.OMP_LSP_IMPORTER_FANOUT_MAX;
+	const max = maxRaw ? Number.parseInt(maxRaw, 10) : 10;
+	const maxImporters = Number.isFinite(max) && max > 0 ? max : 10;
+
+	let importers: string[];
+	try {
+		importers = await findTsJsImporters(editedFile, cwd, { maxImporters, signal });
+	} catch {
+		return [];
+	}
+	if (importers.length === 0) return [];
+
+	const config = getConfig(cwd);
+	const settled = await Promise.allSettled(
+		importers.map(async (importerPath): Promise<ImporterDiagnostics | null> => {
+			const importerServers = getServersForFile(config, importerPath);
+			if (importerServers.length === 0) return null;
+
+			// Ensure the importer is opened in any LSP server that handles its
+			// extension so the server analyzes it and publishes diagnostics.
+			await Promise.allSettled(
+				importerServers.map(async ([, serverConfig]) => {
+					if (serverConfig.createClient) return;
+					const client = await getOrCreateClient(serverConfig, cwd);
+					await ensureFileOpen(client, importerPath, signal);
+				}),
+			);
+
+			const diags = await getDiagnosticsForFile(importerPath, cwd, importerServers, { signal });
+			if (!diags || diags.messages.length === 0) return null;
+			return {
+				file: formatPathRelativeToCwd(importerPath, cwd),
+				messages: diags.messages,
+				errored: diags.errored,
+			};
+		}),
+	);
+
+	const collected: ImporterDiagnostics[] = [];
+	for (const r of settled) {
+		if (r.status === "fulfilled" && r.value !== null) collected.push(r.value);
+	}
+	return collected;
 }
 
 /**
@@ -229,11 +348,22 @@ async function fetchDiagnosticsWithDeferral(args: {
 	servers: Array<[string, ServerConfig]>;
 	minVersions: ServerVersionMap | undefined;
 	expectedDocumentVersions: ServerVersionMap | undefined;
+	preEditBaseline?: PreEditBaseline;
 	transformDiagnostics?: ResolvedWritethroughOptions["transformDiagnostics"];
 	deferred?: { onDeferredDiagnostics: (diagnostics: FileDiagnosticsResult) => void; signal: AbortSignal };
 	signal?: AbortSignal;
 }): Promise<FileDiagnosticsResult | undefined> {
-	const { dst, cwd, servers, minVersions, expectedDocumentVersions, transformDiagnostics, deferred, signal } = args;
+	const {
+		dst,
+		cwd,
+		servers,
+		minVersions,
+		expectedDocumentVersions,
+		preEditBaseline,
+		transformDiagnostics,
+		deferred,
+		signal,
+	} = args;
 	const apply = (d: FileDiagnosticsResult | undefined) =>
 		d && transformDiagnostics ? transformDiagnostics(dst, d) : d;
 
@@ -244,6 +374,7 @@ async function fetchDiagnosticsWithDeferral(args: {
 				signal,
 				minVersions,
 				expectedDocumentVersions,
+				preEditBaseline,
 			}),
 		);
 	}
@@ -253,6 +384,7 @@ async function fetchDiagnosticsWithDeferral(args: {
 		signal: deferred.signal,
 		minVersions,
 		expectedDocumentVersions,
+		preEditBaseline,
 		timeoutMs: DEFERRED_DIAGNOSTICS_WAIT_TIMEOUT_MS,
 	});
 	const INLINE_TIMEOUT = Symbol("inline-diagnostics-timeout");
@@ -287,7 +419,12 @@ async function runLspWritethrough(
 	},
 	runOptions?: RunLspWritethroughOptions,
 ): Promise<FileDiagnosticsResult | undefined> {
-	const { enableFormat, enableDiagnostics } = options;
+	// Invalidate any cached protocol-pivot entries that watch this
+	// file's extension. Cheap; runs before the no-servers early-return
+	// so it fires even for languages without an LSP configured.
+	invalidateForFile(cwd, dst);
+	const { enableFormat, enableDiagnostics, timeoutMs } = options;
+	const startMs = performance.now();
 	const contentAlreadyWritten = runOptions?.contentAlreadyWritten ?? false;
 
 	let finalContent = content;
@@ -329,11 +466,20 @@ async function runLspWritethrough(
 	const { lspServers, customLinterServers } = splitServers(servers);
 	const useCustomFormatter = enableFormat && customLinterServers.length > 0;
 
-	// Capture diagnostic versions BEFORE syncing to detect stale diagnostics
+	// Capture diagnostic versions BEFORE syncing to detect stale diagnostics.
 	// Bound client creation by the writethrough budget: a hung/broken server
 	// must not add its full init wait (30s default) to every edit.
 	const minVersionsPromise = enableDiagnostics ? captureDiagnosticVersions(cwd, servers, 5_000, signal) : undefined;
+	// Capture pre-edit diagnostic content alongside so the post-edit set can
+	// be filtered to only NEW entries.
+	const preEditBaselinePromise = enableDiagnostics ? capturePreEditDiagnostics(dst, cwd, servers) : undefined;
+	// Both captures cold-start the LSP client. On the custom-formatter path defer
+	// them (like minVersions) so client init overlaps formatting instead of
+	// blocking it — awaiting here would reintroduce the cold-start latency the
+	// deferral exists to avoid, and deadlocks when the formatter is what drives
+	// the client to become ready. They resolve inside the formatter Promise.all.
 	let minVersions = useCustomFormatter ? undefined : await minVersionsPromise;
+	let preEditBaseline = useCustomFormatter ? undefined : await preEditBaselinePromise;
 	let expectedDocumentVersions: ServerVersionMap | undefined;
 
 	let formatter: FileFormatResult | undefined;
@@ -342,7 +488,7 @@ async function runLspWritethrough(
 	let synced = false;
 	let operationSignal: AbortSignal | undefined;
 	try {
-		const timeoutSignal = AbortSignal.timeout(5_000);
+		const timeoutSignal = AbortSignal.timeout(timeoutMs);
 		timeoutSignal.addEventListener(
 			"abort",
 			() => {
@@ -356,12 +502,14 @@ async function runLspWritethrough(
 				// Custom linters operate on on-disk input; the shared pre-write also
 				// supports implementations that inspect the file before formatting.
 				if (!contentAlreadyWritten) await writeContent(content);
-				const [formattedContent, capturedVersions] = await Promise.all([
+				const [formattedContent, capturedVersions, capturedBaseline] = await Promise.all([
 					formatContent(dst, content, cwd, customLinterServers, operationSignal),
 					minVersionsPromise,
+					preEditBaselinePromise,
 				]);
 				finalContent = formattedContent;
 				minVersions = capturedVersions;
+				preEditBaseline = capturedBaseline;
 				formatter = finalContent !== content ? FileFormatResult.FORMATTED : FileFormatResult.UNCHANGED;
 				if (!contentAlreadyWritten || finalContent !== content) await writeContent(finalContent);
 				await notifyWriteCommitted(operationSignal);
@@ -406,6 +554,7 @@ async function runLspWritethrough(
 					servers,
 					minVersions,
 					expectedDocumentVersions,
+					preEditBaseline,
 					signal: deferred.signal,
 					callback: deferred.onDeferredDiagnostics,
 				});
@@ -425,6 +574,7 @@ async function runLspWritethrough(
 			servers,
 			minVersions,
 			expectedDocumentVersions,
+			preEditBaseline,
 			transformDiagnostics: options.transformDiagnostics,
 			deferred,
 			signal,
@@ -440,6 +590,43 @@ async function runLspWritethrough(
 		};
 		diagnostics.formatter = formatter;
 	}
+
+	// Importer fan-out — surface diagnostics for files that import the edited
+	// file. Best-effort: if the scan or any per-importer fetch fails, swallow
+	// and return primary diagnostics. Disable via OMP_LSP_IMPORTER_FANOUT=false.
+	if (enableDiagnostics && diagnostics && process.env.OMP_LSP_IMPORTER_FANOUT !== "false") {
+		const importerResults = await runImporterFanout(dst, cwd, signal);
+		if (importerResults.length > 0) {
+			diagnostics.importers = importerResults;
+		}
+	}
+
+	// Opt-in: append a one-line `changed_symbols` summary alongside the
+	// diagnostic block. Default behaviour unchanged. Best-effort — any
+	// failure is swallowed (the writethrough must not break edits).
+	if (
+		diagnostics &&
+		(Bun.env.OMP_LSP_CHANGED_SYMBOLS_WRITETHROUGH === "true" ||
+			process.env.OMP_LSP_CHANGED_SYMBOLS_WRITETHROUGH === "true")
+	) {
+		try {
+			const changed = await findChangedSymbols(cwd, {});
+			diagnostics.messages = [...diagnostics.messages, formatChangedSymbolsSummary(changed)];
+		} catch {
+			// swallow
+		}
+	}
+
+	logger.debug("lsp writethrough complete", {
+		dst: formatPathRelativeToCwd(dst, cwd),
+		durationMs: Math.round(performance.now() - startMs),
+		timeoutMs,
+		timedOut,
+		hasDiagnostics: diagnostics !== undefined,
+		messageCount: diagnostics?.messages?.length ?? 0,
+		importerCount: diagnostics?.importers?.length ?? 0,
+		serverCount: servers.length,
+	});
 
 	return diagnostics;
 }
@@ -500,6 +687,7 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 	const resolvedOptions: ResolvedWritethroughOptions = {
 		enableFormat: options?.enableFormat ?? false,
 		enableDiagnostics: options?.enableDiagnostics ?? false,
+		timeoutMs: resolveWritethroughTimeoutMs(options?.timeoutMs),
 		transformDiagnostics: options?.transformDiagnostics,
 	};
 	return async (

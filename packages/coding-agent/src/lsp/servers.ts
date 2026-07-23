@@ -1,3 +1,4 @@
+import { GrepOutputMode, grep } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { throwIfAborted } from "../tools/tool-errors";
 import {
@@ -33,6 +34,8 @@ export const LSP_READONLY_ACTIONS: ReadonlySet<string> = new Set([
 	"symbols",
 	"status",
 	"capabilities",
+	"call_hierarchy",
+	"type_hierarchy",
 ]);
 
 export interface LspStartupServerInfo {
@@ -52,6 +55,78 @@ export interface LspWarmupOptions {
 	/** Called when starting to connect to servers */
 	onConnecting?: (serverNames: string[]) => void;
 }
+
+/**
+ * Build a single ripgrep glob (with brace alternation) matching any of a
+ * server's file types. Extensions (`.cs`) become `*.cs`; bare names pass
+ * through. Used to probe whether a project actually contains files a server
+ * can serve.
+ */
+export function lspFileTypeGlob(fileTypes: string[]): string {
+	const parts = Array.from(new Set(fileTypes.map(ft => (ft.startsWith(".") ? `*${ft}` : ft))));
+	return parts.length === 1 ? parts[0] : `{${parts.join(",")}}`;
+}
+
+/**
+ * Whether the workspace contains at least one tracked file matching any of the
+ * given file types. Uses the gitignore-aware native walker and short-circuits
+ * on the first hit. Abort and scan failures both resolve to whatever was seen.
+ */
+export async function workspaceHasMatchingFileType(cwd: string, fileTypes: string[]): Promise<boolean> {
+	if (fileTypes.length === 0) return false;
+	const controller = new AbortController();
+	let found = false;
+	try {
+		await grep(
+			{
+				// `.` matches any non-empty line — a cheap "file has content" probe
+				// so FilesWithMatches mode enumerates files passing the glob filter.
+				pattern: ".",
+				path: cwd,
+				glob: lspFileTypeGlob(fileTypes),
+				mode: GrepOutputMode.FilesWithMatches,
+				gitignore: true,
+				hidden: false,
+				signal: controller.signal,
+			},
+			(err, match) => {
+				if (err) return;
+				if (match?.path) {
+					found = true;
+					controller.abort();
+				}
+			},
+		);
+	} catch {
+		// Our own abort (short-circuit) and genuine scan failures both land here;
+		// `found` already reflects whether a matching file was seen.
+	}
+	return found;
+}
+
+/**
+ * Servers eligible for eager warmup: root-marker + binary matched (via
+ * `getLspServers`) AND the workspace actually contains a file of their file
+ * types. Servers with no matching files stay configured and start lazily on
+ * first file open — so a C# server whose root markers include the catch-all
+ * `.git` no longer warms up in a repo that has no `.cs` files.
+ */
+async function selectWarmableLspServers(config: LspConfig, cwd: string): Promise<Array<[string, ServerConfig]>> {
+	const candidates = getLspServers(config);
+	if (candidates.length === 0) return [];
+	const presence = await Promise.all(
+		candidates.map(([, serverConfig]) => workspaceHasMatchingFileType(cwd, serverConfig.fileTypes)),
+	);
+	return candidates.filter((_, i) => presence[i]);
+}
+
+/**
+ * Synchronous, un-gated snapshot of servers that match the project's root
+ * markers + an available binary, shown immediately as "connecting". The
+ * expensive file-presence gate runs in {@link warmupLspServers}; callers
+ * reconcile this list against the warmup result (dropping servers that were
+ * gated out) so startup is never blocked on a workspace scan.
+ */
 
 export function discoverStartupLspServers(
 	cwd: string,
@@ -77,7 +152,7 @@ export async function warmupLspServers(cwd: string, options?: LspWarmupOptions):
 	const config = loadConfig(cwd);
 	setIdleTimeout(config.idleTimeoutMs);
 	const servers: LspWarmupResult["servers"] = [];
-	const lspServers = getLspServers(config);
+	const lspServers = await selectWarmableLspServers(config, cwd);
 
 	// Notify caller which servers we're connecting to
 	if (lspServers.length > 0 && options?.onConnecting) {

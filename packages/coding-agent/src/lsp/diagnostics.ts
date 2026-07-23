@@ -1,13 +1,23 @@
 import * as fs from "node:fs";
 import path from "node:path";
-import { logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { untilAborted } from "@oh-my-pi/pi-utils";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
 import { throwIfAborted } from "../tools/tool-errors";
-import { getOrCreateClient, sendRequest, supportsDocumentDiagnostics, waitForProjectLoaded } from "./client";
+import {
+	getOrCreateClient,
+	pullDocumentDiagnostics,
+	pullWorkspaceDiagnostics,
+	sendRequest,
+	supportsDocumentDiagnostics,
+	supportsWorkspacePullDiagnostics,
+	waitForProjectLoaded,
+} from "./client";
 import { getLinterClient } from "./clients";
 import { hasRootMarkerAncestor } from "./config";
 import { applyTextEditsToString } from "./edits";
 import { resolveFormatOptions } from "./format-options";
+import type { PreEditBaseline } from "./new-only-filter";
+import { buildPerServerPreEditIndex, subtractPreEditForServer } from "./new-only-filter";
 import { isProjectAwareLspServer } from "./servers";
 import type {
 	Diagnostic,
@@ -23,6 +33,7 @@ import {
 	fileToUri,
 	formatDiagnostic,
 	formatDiagnosticsSummary,
+	formatGroupedDiagnosticMessages,
 	formatLocation,
 	readLocationContext,
 	sortDiagnostics,
@@ -34,6 +45,9 @@ export const SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS = 3000;
 export const BATCH_DIAGNOSTICS_WAIT_TIMEOUT_MS = 400;
 const DIAGNOSTICS_POLL_MS = 100;
 const DIAGNOSTICS_SETTLE_MS = 250;
+/** How long a push+pull server may stay silent before the wait issues a
+ *  single validating pull (push remains the primary trigger). */
+export const PULL_FALLBACK_AFTER_MS = 750;
 /**
  * How long the edit/write writethrough blocks inline waiting for fresh
  * diagnostics before handing slow servers off to the deferred late-injection
@@ -62,6 +76,46 @@ export const DEFERRED_DIAGNOSTICS_WAIT_TIMEOUT_MS = 12_000;
  */
 export const DIAGNOSTICS_PIPELINE_GRACE_MS = 10_000;
 export const MAX_GLOB_DIAGNOSTIC_TARGETS = 20;
+export interface DiagnosticFilterOptions {
+	severity?: "error" | "warning" | "info" | "hint";
+	code?: string;
+	deprecated?: boolean;
+}
+
+const DIAGNOSTIC_SEVERITY_THRESHOLDS: Record<NonNullable<DiagnosticFilterOptions["severity"]>, number> = {
+	error: 1,
+	warning: 2,
+	info: 3,
+	hint: 4,
+};
+
+/** Apply agent-requested diagnostic filters without depending on push or pull provenance. */
+export function filterDiagnostics(diagnostics: Diagnostic[], filters: DiagnosticFilterOptions): Diagnostic[] {
+	if (filters.severity === undefined && filters.code === undefined && filters.deprecated !== true) {
+		return diagnostics;
+	}
+
+	const maximumSeverity =
+		filters.severity === undefined ? undefined : DIAGNOSTIC_SEVERITY_THRESHOLDS[filters.severity];
+	const codeMatchers = filters.code
+		?.split(",")
+		.map(entry => entry.trim())
+		.filter(entry => entry.length > 0);
+
+	return diagnostics.filter(diagnostic => {
+		if (maximumSeverity !== undefined && (diagnostic.severity ?? 1) > maximumSeverity) return false;
+		if (codeMatchers && codeMatchers.length > 0) {
+			if (diagnostic.code === undefined) return false;
+			const diagnosticCode = String(diagnostic.code);
+			const matches = codeMatchers.some(matcher =>
+				matcher.endsWith("*") ? diagnosticCode.startsWith(matcher.slice(0, -1)) : diagnosticCode === matcher,
+			);
+			if (!matches) return false;
+		}
+		return filters.deprecated !== true || diagnostic.tags?.includes(2) === true;
+	});
+}
+
 export const WORKSPACE_SYMBOL_LIMIT = 200;
 export const PROJECT_INDEXED_ACTIONS: ReadonlySet<string> = new Set([
 	"definition",
@@ -134,6 +188,9 @@ function filterOrphanProjectDiagnostics(
 
 const LOCATION_CONTEXT_LINES = 1;
 export const REFERENCE_CONTEXT_LIMIT = 50;
+/** Breadth gates for the `Next: lsp graph(...)` trailer on wide references results. */
+export const WIDE_REFERENCES_HITS = 50;
+export const WIDE_REFERENCES_FILES = 10;
 
 export const REFERENCES_RETRY_COUNT = 2;
 export const REFERENCES_RETRY_DELAY_MS = 250;
@@ -196,49 +253,29 @@ interface WaitForDiagnosticsOptions {
 	settleMs?: number;
 }
 
-function requestDocumentDiagnostics(
-	client: LspClient,
-	uri: string,
-	signal: AbortSignal | undefined,
-	timeoutMs: number,
-): Promise<Diagnostic[] | undefined> {
-	return sendRequest(client, "textDocument/diagnostic", { textDocument: { uri } }, signal, timeoutMs)
-		.then(report => {
-			if (!report || typeof report !== "object" || !("kind" in report) || report.kind !== "full") {
-				return undefined;
-			}
-			if (!("items" in report) || !Array.isArray(report.items)) return undefined;
-			return report.items;
-		})
-		.catch(err => {
-			if (!signal?.aborted) {
-				logger.debug("LSP document diagnostic pull failed", { server: client.name, uri, error: String(err) });
-			}
-			return undefined;
-		});
-}
-
 export async function waitForDiagnostics(
 	client: LspClient,
 	uri: string,
 	options: WaitForDiagnosticsOptions = {},
 ): Promise<Diagnostic[]> {
 	const { timeoutMs = 3000, signal, minVersion, expectedDocumentVersion, settleMs = DIAGNOSTICS_SETTLE_MS } = options;
-	const deadline = Date.now() + timeoutMs;
-	let pullAttempted = false;
-	let pullResultPromise: Promise<{ diagnostics: Diagnostic[] | undefined }> | undefined;
-	let pulled: Diagnostic[] | undefined;
+	const start = Date.now();
+	const deadline = start + timeoutMs;
 	let settledRef: PublishedDiagnostics | undefined;
 	let settledAt = 0;
+	// Pull-model servers (Roslyn LS) never push — pull eagerly; the pull may
+	// outlast a short wait budget, which is deliberate (correctness over
+	// latency: without it a pull-only server yields permanently-empty
+	// diagnostics). Servers advertising both keep push as the trigger: a
+	// single fallback pull fires only if no push lands within the window.
+	const canPull = supportsDocumentDiagnostics(client);
+	let pulled = false;
+	if (canPull && !client.hasReceivedPushDiagnostics) {
+		pulled = true;
+		await pullDocumentDiagnostics(client, uri, signal, Math.min(Math.max(timeoutMs, 3_000), 10_000));
+	}
 	while (Date.now() < deadline) {
 		throwIfAborted(signal);
-		if (!pullAttempted && supportsDocumentDiagnostics(client)) {
-			pullAttempted = true;
-			pullResultPromise = requestDocumentDiagnostics(client, uri, signal, Math.max(1, deadline - Date.now())).then(
-				diagnostics => ({ diagnostics }),
-			);
-		}
-
 		const versionOk = minVersion === undefined || client.diagnosticsVersion > minVersion;
 		const published = client.diagnostics.get(uri);
 		if (published && versionOk) {
@@ -254,19 +291,14 @@ export async function waitForDiagnostics(
 			} else if (Date.now() - settledAt >= settleMs) {
 				return published.diagnostics;
 			}
-		}
-
-		const pollMs = Math.min(DIAGNOSTICS_POLL_MS, Math.max(0, deadline - Date.now()));
-		if (!pullResultPromise) {
-			await Bun.sleep(pollMs);
+		} else if (!pulled && canPull && Date.now() - start >= PULL_FALLBACK_AFTER_MS) {
+			// Push+pull server that stayed silent (or stale): validate via one pull.
+			pulled = true;
+			await pullDocumentDiagnostics(client, uri, signal, Math.max(1_000, timeoutMs - (Date.now() - start)));
 			continue;
 		}
-		const pullResult = await Promise.race([pullResultPromise, Bun.sleep(pollMs).then(() => undefined)]);
-		if (pullResult) {
-			pullResultPromise = undefined;
-			pulled = pullResult.diagnostics;
-			if (pulled !== undefined) break;
-		}
+
+		await Bun.sleep(Math.min(DIAGNOSTICS_POLL_MS, Math.max(0, deadline - Date.now())));
 	}
 
 	const versionOk = minVersion === undefined || client.diagnosticsVersion > minVersion;
@@ -274,17 +306,68 @@ export async function waitForDiagnostics(
 	if (published && versionOk) {
 		return published.diagnostics;
 	}
-	if (pullResultPromise) {
-		pulled = (await pullResultPromise).diagnostics;
-	}
 	throwIfAborted(signal);
-	if (pulled === undefined) return [];
-	client.diagnostics.set(uri, {
-		diagnostics: pulled,
-		version: expectedDocumentVersion ?? client.openFiles.get(uri)?.version ?? null,
-	});
-	client.diagnosticsVersion += 1;
-	return pulled;
+	return [];
+}
+
+/** Cap on per-file sections rendered from a workspace diagnostics pull. */
+export const MAX_WORKSPACE_PULL_FILES = 50;
+
+/**
+ * Workspace diagnostics via LSP pull (`workspace/diagnostic`) across live
+ * clients advertising workspace pull support (e.g. Roslyn LS). Feeds the
+ * shared per-client store, applies agent-requested filters post-collection,
+ * and renders per-file sections. Returns null when no live client supports
+ * workspace pull or every pull failed — callers fall back to build-tool
+ * diagnostics.
+ */
+export async function collectWorkspacePullDiagnostics(
+	cwd: string,
+	liveClients: readonly LspClient[],
+	filters: DiagnosticFilterOptions,
+	signal?: AbortSignal,
+): Promise<string | null> {
+	const capable = liveClients.filter(client => supportsWorkspacePullDiagnostics(client));
+	if (capable.length === 0) return null;
+	const byFile = new Map<string, Diagnostic[]>();
+	const serverNames: string[] = [];
+	for (const client of capable) {
+		throwIfAborted(signal);
+		const touched = await pullWorkspaceDiagnostics(client, signal);
+		if (touched === null) continue;
+		serverNames.push(path.basename(client.config.command));
+		for (const uri of touched) {
+			const published = client.diagnostics.get(uri);
+			if (!published || published.diagnostics.length === 0) continue;
+			const rel = formatPathRelativeToCwd(uriToFile(uri), cwd);
+			const bucket = byFile.get(rel);
+			if (bucket) bucket.push(...published.diagnostics);
+			else byFile.set(rel, [...published.diagnostics]);
+		}
+	}
+	if (serverNames.length === 0) return null;
+	const header = `Workspace diagnostics (LSP pull; servers: ${serverNames.join(", ")})`;
+	const sections: string[] = [];
+	let filesWithIssues = 0;
+	for (const rel of Array.from(byFile.keys()).sort()) {
+		const filtered = filterDiagnostics(byFile.get(rel) ?? [], filters);
+		if (filtered.length === 0) continue;
+		filesWithIssues += 1;
+		if (filesWithIssues > MAX_WORKSPACE_PULL_FILES) continue;
+		sortDiagnostics(filtered);
+		sections.push(`${rel}: ${formatDiagnosticsSummary(filtered)}`);
+		sections.push(formatGroupedDiagnosticMessages(filtered.map(diagnostic => formatDiagnostic(diagnostic, rel))));
+	}
+	if (filesWithIssues === 0) {
+		return `${header}: no issues`;
+	}
+	const lines = [`${header}:`, ...sections];
+	if (filesWithIssues > MAX_WORKSPACE_PULL_FILES) {
+		lines.push(
+			`[…${filesWithIssues - MAX_WORKSPACE_PULL_FILES} more file(s) with issues elided — narrow with severity/code filters]`,
+		);
+	}
+	return lines.join("\n");
 }
 
 /** Result from getDiagnosticsForFile */
@@ -299,14 +382,63 @@ export interface FileDiagnosticsResult {
 	errored: boolean;
 	/** Whether the file was formatted */
 	formatter?: FileFormatResult;
+	/**
+	 * Number of pre-edit diagnostics that were suppressed by the NEW-only
+	 * filter (when caller supplied a `preEditBaseline`). Useful for
+	 * surfacing "(N pre-existing suppressed)" in the model's view so the
+	 * model knows the file isn't necessarily clean — only the edit's
+	 * blast radius is being shown.
+	 */
+	suppressedCount?: number;
+	/**
+	 * Per-importer diagnostics — fired when importer fan-out is enabled.
+	 * Each entry is one file that imports the edited file (TS/JS only in
+	 * v1) along with its current diagnostic set. Useful blast-radius signal
+	 * for catching downstream regressions invisible to per-file diagnostics.
+	 *
+	 * Disable via OMP_LSP_IMPORTER_FANOUT=false. Capped at 10 importers per
+	 * edit; widen via OMP_LSP_IMPORTER_FANOUT_MAX=N.
+	 *
+	 * v1 limitation: importer diagnostics are NOT NEW-only filtered — they
+	 * surface the importer's full current diagnostic set. Pre-edit baselines
+	 * for importers require pre-sync discovery, which is expensive on large
+	 * workspaces. Revisit when the model reports importer noise.
+	 */
+	importers?: ImporterDiagnostics[];
+	/** Importers whose diagnostic identity set is unchanged since the last
+	 *  surfaced edit (ledger-collapsed; messages omitted). */
+	importersUnchanged?: string[];
+	/** Importers that previously reported diagnostics and no longer do
+	 *  (reported once, then dropped from the ledger). */
+	importersFixed?: string[];
+	/** Servers with active $/progress work at answer time — diagnostics may
+	 *  be incomplete; they refresh automatically (no reload needed). */
+	indexing?: string[];
 }
 
+/** One importer's diagnostic set, surfaced under FileDiagnosticsResult.importers. */
+export interface ImporterDiagnostics {
+	/** Workspace-relative path of the importer file. */
+	file: string;
+	/** Formatted diagnostic messages from the LSP server(s) for this importer. */
+	messages: string[];
+	/** True if any diagnostic is severity=error. */
+	errored: boolean;
+}
 export type ServerVersionMap = Map<string, number>;
 
 interface GetDiagnosticsForFileOptions {
 	signal?: AbortSignal;
 	minVersions?: ServerVersionMap;
 	expectedDocumentVersions?: ServerVersionMap;
+	/**
+	 * Pre-edit diagnostic baseline. When supplied, post-edit diagnostics
+	 * matching the baseline (same `(code, normalizedMessage)` and within
+	 * ±DIFF_LINE_FUZZ lines) are suppressed — the result surfaces only
+	 * diagnostics introduced by the edit. Captured via
+	 * {@link capturePreEditDiagnostics} before writethrough syncs new content.
+	 */
+	preEditBaseline?: PreEditBaseline;
 	/** Per-server wait budget (ms). Defaults to {@link SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS}. */
 	timeoutMs?: number;
 	/**
@@ -357,6 +489,45 @@ export async function captureOpenFileVersions(
 	);
 	return versions;
 }
+/**
+ * Capture the pre-edit diagnostic baseline for a file across all LSP servers.
+ *
+ * Reads each LSP client's currently-published diagnostics for the file's URI
+ * and builds a per-server `(code, normalizedMessage)` → [startLines] index.
+ * Pass the result to {@link getDiagnosticsForFile} via `preEditBaseline` so
+ * the post-edit diagnostic set is filtered to only NEW entries.
+ *
+ * Linter servers (`createClient`) are skipped — they compute diagnostics
+ * on-demand via `lint()` rather than pushing them to `client.diagnostics`,
+ * so a true pre-edit baseline would require re-running the linter pre-edit
+ * (expensive). Linter diagnostics flow through unfiltered for v1.
+ *
+ * Disable via `OMP_LSP_NEW_ONLY=false` — caller can fast-path skip the
+ * baseline capture entirely. We honour the env var here as a defensive
+ * default in case a caller forgets the gate at the call site.
+ */
+export async function capturePreEditDiagnostics(
+	absolutePath: string,
+	cwd: string,
+	servers: Array<[string, ServerConfig]>,
+): Promise<PreEditBaseline> {
+	const baseline: PreEditBaseline = new Map();
+	if (process.env.OMP_LSP_NEW_ONLY === "false") {
+		return baseline;
+	}
+	const uri = fileToUri(absolutePath);
+	await Promise.allSettled(
+		servers.map(async ([serverName, serverConfig]) => {
+			if (serverConfig.createClient) return;
+			const client = await getOrCreateClient(serverConfig, cwd);
+			const published = client.diagnostics.get(uri);
+			if (published && published.diagnostics.length > 0) {
+				baseline.set(serverName, buildPerServerPreEditIndex(published.diagnostics));
+			}
+		}),
+	);
+	return baseline;
+}
 
 /**
  * Get diagnostics for a file using LSP or custom linter client.
@@ -373,7 +544,7 @@ export async function getDiagnosticsForFile(
 	servers: Array<[string, ServerConfig]>,
 	options: GetDiagnosticsForFileOptions = {},
 ): Promise<FileDiagnosticsResult | undefined> {
-	const { signal, minVersions, expectedDocumentVersions, timeoutMs } = options;
+	const { signal, minVersions, expectedDocumentVersions, preEditBaseline, timeoutMs } = options;
 	if (servers.length === 0) {
 		return undefined;
 	}
@@ -403,7 +574,7 @@ export async function getDiagnosticsForFile(
 				if (serverConfig.createClient) {
 					const linterClient = getLinterClient(serverName, serverConfig, cwd);
 					const diagnostics = await linterClient.lint(absolutePath, boundSignal);
-					return { serverName, serverConfig, diagnostics };
+					return { serverName, serverConfig, diagnostics, indexing: false };
 				}
 
 				// Default: use LSP
@@ -422,22 +593,26 @@ export async function getDiagnosticsForFile(
 					minVersion,
 					expectedDocumentVersion,
 				});
-				return { serverName, serverConfig, diagnostics };
+				return { serverName, serverConfig, diagnostics, indexing: client.activeProgressTokens.size > 0 };
 			});
 		}),
 	);
 
+	let totalSuppressed = 0;
+	const indexingServers: string[] = [];
 	for (const result of results) {
 		if (result.status === "fulfilled") {
-			serverNames.push(result.value.serverName);
-			allDiagnostics.push(
-				...filterOrphanProjectDiagnostics(
-					absolutePath,
-					result.value.serverName,
-					result.value.serverConfig,
-					result.value.diagnostics,
-				),
-			);
+			const { serverName, serverConfig, diagnostics } = result.value;
+			serverNames.push(serverName);
+			if (result.value.indexing) indexingServers.push(serverName);
+			const filtered = filterOrphanProjectDiagnostics(absolutePath, serverName, serverConfig, diagnostics);
+			if (preEditBaseline) {
+				const { kept, suppressed } = subtractPreEditForServer(filtered, preEditBaseline.get(serverName));
+				totalSuppressed += suppressed;
+				allDiagnostics.push(...kept);
+			} else {
+				allDiagnostics.push(...filtered);
+			}
 		}
 	}
 
@@ -449,8 +624,10 @@ export async function getDiagnosticsForFile(
 		return {
 			server: serverNames.join(", "),
 			messages: [],
-			summary: "OK",
+			summary: totalSuppressed > 0 ? `OK (${totalSuppressed} pre-existing suppressed)` : "OK",
 			errored: false,
+			suppressedCount: totalSuppressed > 0 ? totalSuppressed : undefined,
+			indexing: indexingServers.length > 0 ? indexingServers : undefined,
 		};
 	}
 
@@ -468,7 +645,8 @@ export async function getDiagnosticsForFile(
 	sortDiagnostics(uniqueDiagnostics);
 	const formatted = uniqueDiagnostics.map(d => formatDiagnostic(d, relPath));
 	const limited = limitDiagnosticMessages(formatted);
-	const summary = formatDiagnosticsSummary(uniqueDiagnostics);
+	const baseSummary = formatDiagnosticsSummary(uniqueDiagnostics);
+	const summary = totalSuppressed > 0 ? `${baseSummary} (${totalSuppressed} pre-existing suppressed)` : baseSummary;
 	const hasErrors = uniqueDiagnostics.some(d => d.severity === 1);
 
 	return {
@@ -476,6 +654,8 @@ export async function getDiagnosticsForFile(
 		messages: limited,
 		summary,
 		errored: hasErrors,
+		suppressedCount: totalSuppressed > 0 ? totalSuppressed : undefined,
+		indexing: indexingServers.length > 0 ? indexingServers : undefined,
 	};
 }
 

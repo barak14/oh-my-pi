@@ -15,23 +15,32 @@ import { truncateForPrompt } from "../tools/approval";
 import { formatPathRelativeToCwd, resolveToCwd } from "../tools/path-utils";
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
 import { clampTimeout } from "../tools/tool-timeouts";
+import { runCallHierarchy } from "./call-hierarchy";
+import { findCallSitesWithArg } from "./call-sites-with-arg";
+import { findChangedSymbols } from "./changed-symbols";
 import {
 	applyWorkspaceEditWithLsp,
 	clearInitializationFailure,
+	DIAGNOSTICS_INDEXING_PATIENCE_MS,
 	ensureFileOpen,
 	getActiveClients,
+	getAllLspClients,
 	getOrCreateClient,
 	isRustAnalyzerClient,
 	type LspServerStatus,
 	refreshFile,
 	sendNotification,
 	sendRequest,
+	waitForIndexingSettled,
 	waitForProjectLoaded,
 } from "./client";
 import { getLinterClient } from "./clients";
 import { getServersForFile } from "./config";
 import {
 	BATCH_DIAGNOSTICS_WAIT_TIMEOUT_MS,
+	collectWorkspacePullDiagnostics,
+	type DiagnosticFilterOptions,
+	filterDiagnostics,
 	formatLocationWithContext,
 	hasRustWorkspaceAncestor,
 	isOnlyQueriedDeclaration,
@@ -42,6 +51,8 @@ import {
 	REFERENCES_RETRY_COUNT,
 	REFERENCES_RETRY_DELAY_MS,
 	SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS,
+	WIDE_REFERENCES_FILES,
+	WIDE_REFERENCES_HITS,
 	WORKSPACE_SYMBOL_LIMIT,
 	waitForDiagnostics,
 } from "./diagnostics";
@@ -52,7 +63,56 @@ import {
 	rangesOverlap,
 	sortAndValidateTextEdits,
 } from "./edits";
+import { findGraphHintTarget, formatGraphHint } from "./graph/hints";
+import { clampGraphDepth, normalizeKinds, runLspGraph } from "./graph/run";
+import { findHowUsed } from "./how-used";
+import { runInspect } from "./inspect";
 import { detectLspmux } from "./lspmux";
+import { extractCodeBlocks } from "./markdown/extract-code-blocks";
+import { fetchSection } from "./markdown/fetch-section";
+import { frontmatterQuery } from "./markdown/frontmatter-query";
+import { getOrBuildIndex as getOrBuildBpIndex } from "./protocol/android-bp/index-cache";
+import { getOrBuildBuildGraph } from "./protocol/build-graph/index-cache";
+import {
+	buildMultiKindSubgraph,
+	collectReverseDepEdges,
+	normalizeBuildGraphKinds,
+} from "./protocol/build-graph/subgraph";
+import { checkCompdbStatus } from "./protocol/clangd/compdb-status";
+import { getOrBuildClassIndex } from "./protocol/class-index/index-cache";
+import { lookupByName as classLookupByName } from "./protocol/class-index/resolver";
+import { resolveGradleSource } from "./protocol/gradle/resolver";
+import { clearWorkspace as clearProtocolCache } from "./protocol/indexer-cache";
+import { runProtocol } from "./protocol/protocol-dispatch";
+import { analyzeDenial } from "./protocol/sepolicy/analyzer";
+import { parseDenialLog } from "./protocol/sepolicy/denial-parser";
+import { discoverSepolicyRoots } from "./protocol/sepolicy/discover-roots";
+import { getOrBuildSepolicyIndex } from "./protocol/sepolicy/index-cache";
+import { resolveService } from "./protocol/services/resolver";
+import { classifyReferences } from "./references-classify";
+import { enrichWithContext, resolveContextLines } from "./references-context";
+import {
+	formatAugmentedReferences,
+	formatBuildDeps,
+	formatBuildGraphResult,
+	formatCallSitesWithArgResult,
+	formatChangedSymbolsResult,
+	formatClassLookup,
+	formatCompdbGapHint,
+	formatExtractCodeBlocksResult,
+	formatFetchSectionResult,
+	formatFindModuleResult,
+	formatFrontmatterQueryResult,
+	formatGradleCompdbGapHint,
+	formatGraphResult,
+	formatHowUsedResult,
+	formatSepolicyAnalyses,
+	formatSepolicyNotFoundHint,
+	formatServiceInfo,
+	formatTestsForResult,
+	renderCall,
+	renderResult,
+} from "./render";
 import {
 	configCache,
 	getConfig,
@@ -64,6 +124,8 @@ import {
 	LSP_READONLY_ACTIONS,
 	reloadServer,
 } from "./servers";
+import { findTestsFor } from "./tests-for";
+import { formatTypeHierarchyResult, runTypeHierarchy } from "./type-hierarchy";
 import {
 	type CodeAction,
 	type CodeActionContext,
@@ -147,6 +209,27 @@ async function enumerateRenamePairs(
 }
 
 /**
+ * For `protocol(name='grpc', mode='consumers')`, the LSP schema only
+ * has a singular `method` field. Treat it as a comma-separated list
+ * (when applicable) so callers can pass `method: 'OldRpc, OtherRpc'`.
+ * Returns undefined when the field is empty or the family/mode is not
+ * the consumers-with-filter shape.
+ */
+function parseMethodsFilter(
+	method: string | undefined,
+	name: string | undefined,
+	mode: string | undefined,
+): string[] | undefined {
+	if (name !== "grpc" || mode !== "consumers") return undefined;
+	if (!method || method.trim().length === 0) return undefined;
+	const parts = method
+		.split(",")
+		.map(s => s.trim())
+		.filter(s => s.length > 0);
+	return parts.length > 0 ? parts : undefined;
+}
+
+/**
  * LSP tool for language server protocol operations.
  */
 export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Theme> {
@@ -169,6 +252,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 	readonly summary = "Query LSP (language server) for diagnostics, hover info, and references";
 	readonly description: string;
 	readonly parameters = lspSchema;
+	readonly renderCall = renderCall;
+	readonly renderResult = renderResult;
+	readonly mergeCallAndResult = true;
+	readonly inline = true;
 	readonly strict = true;
 
 	constructor(private readonly session: ToolSession) {
@@ -186,10 +273,27 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		_onUpdate?: AgentToolUpdateCallback<LspToolDetails>,
 		_context?: AgentToolContext,
 	): Promise<AgentToolResult<LspToolDetails>> {
-		const { action, file, line, symbol, query, new_name, apply, timeout } = params;
+		const {
+			action,
+			file,
+			line,
+			symbol,
+			query,
+			new_name,
+			apply,
+			timeout,
+			severity,
+			code,
+			deprecated,
+			name: protocolName,
+			mode: protocolMode,
+			target: protocolTarget,
+			method: protocolMethod,
+		} = params;
 		if (this.session.lspReadOnly && !LSP_READONLY_ACTIONS.has(action)) {
 			throw new ToolError(`LSP action ${action} is disabled in this read-only session`);
 		}
+		const diagnosticFilters: DiagnosticFilterOptions = { severity, code, deprecated };
 		const timeoutSec = clampTimeout("lsp", timeout, this.session.settings.get("tools.maxTimeout"));
 		const timeoutSignal = AbortSignal.timeout(timeoutSec * 1000);
 		const callerSignal = signal;
@@ -248,7 +352,30 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 
 		// Diagnostics can be batch or single-file - queries all applicable servers
 		if (action === "diagnostics") {
+			// Correctness over latency: if any live server for this cwd is mid-index,
+			// wait it out (bounded) so the answer reflects settled state. Results
+			// still carry `indexing` trailers if the bound expires.
+			const liveClients = getAllLspClients().filter(c => c.cwd === this.session.cwd);
+			if (liveClients.some(c => c.activeProgressTokens.size > 0)) {
+				await waitForIndexingSettled(liveClients, DIAGNOSTICS_INDEXING_PATIENCE_MS, signal);
+			}
+
 			if (file === "*") {
+				// LSP-native workspace pull first (servers advertising
+				// workspaceDiagnostics, e.g. Roslyn LS); build-tool fallback
+				// preserves prior behavior for push-only ecosystems.
+				const pulledOutput = await collectWorkspacePullDiagnostics(
+					this.session.cwd,
+					liveClients,
+					diagnosticFilters,
+					signal,
+				);
+				if (pulledOutput !== null) {
+					return {
+						content: [{ type: "text", text: pulledOutput }],
+						details: { action, success: true, request: params },
+					};
+				}
 				// `*` => run workspace diagnostics across all configured servers
 				const result = await runWorkspaceDiagnostics(this.session.cwd, signal);
 				return {
@@ -372,7 +499,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					}
 				}
 
-				sortDiagnostics(uniqueDiagnostics);
+				const filteredDiagnostics = filterDiagnostics(uniqueDiagnostics, diagnosticFilters);
+				sortDiagnostics(filteredDiagnostics);
 
 				if (!detailed && targets.length === 1) {
 					if (succeededServers === 0) {
@@ -387,7 +515,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						};
 					}
 
-					if (uniqueDiagnostics.length === 0) {
+					if (filteredDiagnostics.length === 0) {
 						const text =
 							failedServers.length > 0
 								? `OK\n${theme.status.warning} some servers failed: ${failedServers.join(", ")}`
@@ -398,8 +526,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						};
 					}
 
-					const summary = formatDiagnosticsSummary(uniqueDiagnostics);
-					const formatted = uniqueDiagnostics.map(d => formatDiagnostic(d, relPath));
+					const summary = formatDiagnosticsSummary(filteredDiagnostics);
+					const formatted = filteredDiagnostics.map(d => formatDiagnostic(d, relPath));
 					let output = `${summary}:\n${formatGroupedDiagnosticMessages(formatted)}`;
 					if (failedServers.length > 0) {
 						output += `\n${theme.status.warning} some servers failed: ${failedServers.join(", ")}`;
@@ -410,7 +538,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					};
 				}
 
-				if (uniqueDiagnostics.length === 0) {
+				if (filteredDiagnostics.length === 0) {
 					if (succeededServers === 0) {
 						results.push(
 							`${theme.status.error} ${relPath}: all language servers failed (${failedServers.join(", ")})`,
@@ -424,9 +552,9 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						}
 					}
 				} else {
-					const summary = formatDiagnosticsSummary(uniqueDiagnostics);
+					const summary = formatDiagnosticsSummary(filteredDiagnostics);
 					results.push(`${theme.status.error} ${relPath}: ${summary}`);
-					const formatted = uniqueDiagnostics.map(d => formatDiagnostic(d, relPath));
+					const formatted = filteredDiagnostics.map(d => formatDiagnostic(d, relPath));
 					results.push(formatGroupedDiagnosticMessages(formatted));
 					if (failedServers.length > 0) {
 						results.push(`${theme.status.warning} ${relPath}: some servers failed (${failedServers.join(", ")})`);
@@ -926,6 +1054,229 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			}
 		}
 
+		if (action === "call_sites_with_arg") {
+			const name = (params.symbol ?? params.target ?? "").trim();
+			if (!name || params.arg_index === undefined) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "Error: action=call_sites_with_arg requires `symbol` and `arg_index` parameters.",
+						},
+					],
+					details: { action, success: false, request: params },
+				};
+			}
+			const result = await findCallSitesWithArg(this.session.cwd, {
+				name,
+				argIndex: params.arg_index,
+				valueFilter: params.value_filter,
+				tsconfig: params.tsconfig,
+				path: file,
+			});
+			return {
+				content: [{ type: "text", text: formatCallSitesWithArgResult(result, theme) }],
+				details: { action, success: !result.error, request: params },
+			};
+		}
+
+		if (action === "sepolicy_analyze") {
+			const text = (params.text ?? "").trim();
+			if (!text) {
+				return {
+					content: [
+						{ type: "text", text: "Error: action=sepolicy_analyze requires `text` (raw avc denial log lines)." },
+					],
+					details: { action, success: false, request: params },
+				};
+			}
+			const roots = await discoverSepolicyRoots(this.session.cwd);
+			if (roots.length === 0) {
+				return {
+					content: [{ type: "text", text: formatSepolicyNotFoundHint(this.session.cwd) }],
+					details: { action, success: false, request: params },
+				};
+			}
+			const index = await getOrBuildSepolicyIndex(this.session.cwd, roots, signal);
+			const { denials, diagnostics } = parseDenialLog(text);
+			const analyses = denials.map(d => analyzeDenial(d, index));
+			return {
+				content: [{ type: "text", text: formatSepolicyAnalyses(analyses, diagnostics, theme) }],
+				details: { action, success: true, request: params },
+			};
+		}
+
+		if (action === "find_class") {
+			const name = (params.symbol ?? params.target ?? "").trim();
+			if (!name) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "Error: action=find_class requires `symbol` (FQN or short class name). `file` is reserved for future path narrowing and currently ignored.",
+						},
+					],
+					details: { action, success: false, request: params },
+				};
+			}
+			const index = await getOrBuildClassIndex(this.session.cwd, signal);
+			const result = classLookupByName(index, name);
+			return {
+				content: [{ type: "text", text: formatClassLookup(name, result, theme) }],
+				details: { action, success: result.kind !== "notFound", request: params },
+			};
+		}
+
+		if (action === "find_service") {
+			const name = (params.symbol ?? params.target ?? "").trim();
+			if (!name) {
+				return {
+					content: [{ type: "text", text: "Error: action=find_service requires `symbol` (the service name)." }],
+					details: { action, success: false, request: params },
+				};
+			}
+			const info = await resolveService(name, { cwd: this.session.cwd, signal });
+			const success = info.definitions.length > 0 || info.hals.length > 0 || info.registrations.length > 0;
+			return {
+				content: [{ type: "text", text: formatServiceInfo(info, theme) }],
+				details: { action, success, request: params },
+			};
+		}
+
+		if (action === "find_module") {
+			const name = (params.symbol ?? params.target ?? "").trim();
+			if (!name) {
+				return {
+					content: [
+						{ type: "text", text: "Error: action=find_module requires `symbol` (the bp/mk module name)." },
+					],
+					details: { action, success: false, request: params },
+				};
+			}
+			const index = await getOrBuildBpIndex(this.session.cwd, signal);
+			const success = index.byName.has(name);
+			return {
+				content: [{ type: "text", text: formatFindModuleResult(name, index, theme) }],
+				details: { action, success, request: params },
+			};
+		}
+
+		if (action === "build_deps") {
+			const name = (params.symbol ?? params.target ?? "").trim();
+			if (!name) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "Error: action=build_deps requires `symbol` (the module name to walk reverse-deps for).",
+						},
+					],
+					details: { action, success: false, request: params },
+				};
+			}
+			const requestedDepth = typeof params.depth === "number" ? params.depth : 2;
+			const depthArg = Math.max(1, Math.min(8, Math.trunc(requestedDepth)));
+			const graph = await getOrBuildBuildGraph(this.session.cwd, signal);
+			const edges = collectReverseDepEdges(graph, name, depthArg);
+			const success = graph.byName.has(name);
+			return {
+				content: [{ type: "text", text: formatBuildDeps(name, depthArg, edges, graph, theme) }],
+				details: { action, success, request: params },
+			};
+		}
+
+		if (action === "build_graph") {
+			const name = (params.target ?? params.symbol ?? "").trim();
+			if (!name) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "Error: action=build_graph requires `target` (or `symbol`) — the bp/mk module name to walk forward deps for.",
+						},
+					],
+					details: { action, success: false, request: params },
+				};
+			}
+			const requestedDepth = typeof params.depth === "number" ? params.depth : 2;
+			const depthArg = Math.max(1, Math.min(8, Math.trunc(requestedDepth)));
+			const kindsArg = normalizeBuildGraphKinds(params.kinds);
+			const graph = await getOrBuildBuildGraph(this.session.cwd, signal);
+			if (!graph.byName.has(name)) {
+				return {
+					content: [{ type: "text", text: `[build_graph] ${name} — module not found in build graph` }],
+					details: { action, success: false, request: params },
+				};
+			}
+			const subgraph = await buildMultiKindSubgraph(this.session.cwd, graph, name, depthArg, kindsArg);
+			return {
+				content: [{ type: "text", text: formatBuildGraphResult(name, subgraph, theme) }],
+				details: { action, success: true, request: params },
+			};
+		}
+
+		if (action === "call_hierarchy" || action === "type_hierarchy") {
+			const name = (params.symbol ?? params.target ?? "").trim();
+			if (!name || (file !== undefined && line === undefined)) {
+				const positional = action === "call_hierarchy" ? "call" : "type";
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Error: action=${action} requires \`symbol\`, or \`file\` + \`line\` + \`symbol\`, to resolve the ${positional} hierarchy root.`,
+						},
+					],
+					details: { action, success: false, request: params },
+				};
+			}
+
+			if (action === "call_hierarchy") {
+				const direction = params.direction ?? "in";
+				if (direction !== "in" && direction !== "out") {
+					return {
+						content: [{ type: "text", text: "Error: action=call_hierarchy direction must be `in` or `out`." }],
+						details: { action, success: false, request: params },
+					};
+				}
+				const result = await runCallHierarchy({
+					cwd: this.session.cwd,
+					symbol: name,
+					file: file ? resolveToCwd(file, this.session.cwd) : undefined,
+					line,
+					direction,
+					depth: params.depth,
+					signal,
+				});
+				return {
+					content: [{ type: "text", text: JSON.stringify(result) }],
+					details: { action, success: result.error === undefined, request: params },
+				};
+			}
+
+			const direction = params.direction ?? "both";
+			if (direction !== "super" && direction !== "sub" && direction !== "both") {
+				return {
+					content: [
+						{ type: "text", text: "Error: action=type_hierarchy direction must be `super`, `sub`, or `both`." },
+					],
+					details: { action, success: false, request: params },
+				};
+			}
+			const result = await runTypeHierarchy({
+				cwd: this.session.cwd,
+				symbol: name,
+				file: file ? resolveToCwd(file, this.session.cwd) : undefined,
+				line,
+				direction,
+				depth: params.depth,
+				signal,
+			});
+			return {
+				content: [{ type: "text", text: formatTypeHierarchyResult(result) }],
+				details: { action, success: result.error === undefined, request: params },
+			};
+		}
+
 		// `*` means workspace scope for symbols/reload; other actions need a concrete file.
 		const isWorkspace = file === "*";
 		const requiresFile = !file && action !== "reload";
@@ -1035,6 +1386,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					details: { action, success: false, request: params },
 				};
 			}
+			clearProtocolCache(this.session.cwd);
 			const outputs: string[] = [];
 			for (const [workspaceServerName, workspaceServerConfig] of servers) {
 				throwIfAborted(signal);
@@ -1059,6 +1411,204 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				content: [{ type: "text", text: outputs.join("\n") }],
 				details: { action, serverName: servers.map(([name]) => name).join(", "), success: true, request: params },
 			};
+		}
+
+		if (action === "protocol") {
+			const result = await runProtocol(
+				{
+					name: protocolName ?? "",
+					mode: protocolMode ?? "",
+					target: protocolTarget ?? "",
+					method: protocolMethod,
+					methods: parseMethodsFilter(protocolMethod, protocolName, protocolMode),
+				},
+				{ cwd: this.session.cwd, signal },
+			);
+			return {
+				content: [{ type: "text", text: result.output }],
+				details: { action, success: result.success, request: params },
+			};
+		}
+
+		if (action === "graph") {
+			const focalArg = (params.focal ?? params.target ?? params.symbol ?? "").trim();
+			if (!focalArg) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "Error: action=graph requires `focal` (symbol name | file:line[:col] | graphify node id). `target`/`symbol` are accepted as fallbacks.",
+						},
+					],
+					details: { action, success: false, request: params },
+				};
+			}
+			const depthArg = clampGraphDepth(params.depth);
+			const kindsArg = normalizeKinds(params.kinds);
+			const formatInput = await runLspGraph(
+				this.session.cwd,
+				{ focal: focalArg, depth: depthArg, kinds: kindsArg },
+				signal,
+			);
+			return {
+				content: [{ type: "text", text: formatGraphResult(formatInput, theme) }],
+				details: { action, success: formatInput.kind === "ok", request: params },
+			};
+		}
+
+		// ── inspect ───────────────────────────────────────────────────────────────
+		if (action === "inspect") {
+			const result = await runInspect({
+				cwd: this.session.cwd,
+				file: file ? resolveToCwd(file, this.session.cwd) : undefined,
+				line: typeof line === "number" ? line : undefined,
+				symbol: params.symbol ?? params.target,
+				signal,
+			});
+			return {
+				content: [{ type: "text", text: JSON.stringify(result) }],
+				details: { action, success: result.exhaustiveness?.kind !== "partial", request: params },
+			};
+		}
+
+		if (action === "tests_for") {
+			const name = (params.symbol ?? params.target ?? "").trim();
+			if (!name) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "Error: action=tests_for requires `symbol` (the symbol name to locate test callers for).",
+						},
+					],
+					details: { action, success: false, request: params },
+				};
+			}
+			const result = await findTestsFor(this.session.cwd, name);
+			return {
+				content: [{ type: "text", text: formatTestsForResult(result, theme) }],
+				details: { action, success: result.error === null, request: params },
+			};
+		}
+
+		if (action === "how_used") {
+			const name = (params.symbol ?? params.target ?? "").trim();
+			if (!name) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "Error: action=how_used requires `symbol` (the symbol name to summarize usage for).",
+						},
+					],
+					details: { action, success: false, request: params },
+				};
+			}
+			const result = await findHowUsed(this.session.cwd, name, {
+				sampleSize: typeof params.sample_size === "number" ? params.sample_size : undefined,
+			});
+			return {
+				content: [{ type: "text", text: formatHowUsedResult(result, this.session.cwd) }],
+				details: { action, success: result.error === null, request: params },
+			};
+		}
+
+		if (action === "changed_symbols") {
+			const result = await findChangedSymbols(this.session.cwd, {
+				base: typeof params.base === "string" && params.base.length > 0 ? params.base : undefined,
+				signal,
+			});
+			return {
+				content: [{ type: "text", text: formatChangedSymbolsResult(result) }],
+				details: { action, success: result.error === null, request: params },
+			};
+		}
+
+		if (action === "fetch_section") {
+			const filePath = file ? resolveToCwd(file, this.session.cwd) : null;
+			const heading = (params.heading ?? params.target ?? "").trim();
+			if (!filePath || !heading) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "Error: action=fetch_section requires `file` and `heading` (heading path like 'H1 > H2 > H3').",
+						},
+					],
+					details: { action, success: false, request: params },
+				};
+			}
+			try {
+				const result = await fetchSection(filePath, heading);
+				return {
+					content: [{ type: "text", text: formatFetchSectionResult(result, theme) }],
+					details: { action, success: true, request: params },
+				};
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				return {
+					content: [{ type: "text", text: `fetch_section failed: ${msg}` }],
+					details: { action, success: false, request: params },
+				};
+			}
+		}
+
+		if (action === "extract_code_blocks") {
+			const filePath = file ? resolveToCwd(file, this.session.cwd) : null;
+			if (!filePath) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "Error: action=extract_code_blocks requires `file` (path to a markdown file).",
+						},
+					],
+					details: { action, success: false, request: params },
+				};
+			}
+			try {
+				const blocks = await extractCodeBlocks(filePath, params.lang);
+				return {
+					content: [{ type: "text", text: formatExtractCodeBlocksResult(blocks, params.lang, theme) }],
+					details: { action, success: true, request: params },
+				};
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				return {
+					content: [{ type: "text", text: `extract_code_blocks failed: ${msg}` }],
+					details: { action, success: false, request: params },
+				};
+			}
+		}
+
+		if (action === "frontmatter_query") {
+			try {
+				const result = await frontmatterQuery(this.session.cwd, {
+					path: file ?? undefined,
+					type: params.type,
+					name: params.name,
+					field: params.field,
+				});
+				return {
+					content: [
+						{
+							type: "text",
+							text: formatFrontmatterQueryResult(
+								result,
+								{ type: params.type, name: params.name, field: params.field, path: file ?? undefined },
+								theme,
+							),
+						},
+					],
+					details: { action, success: true, request: params },
+				};
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				return {
+					content: [{ type: "text", text: `frontmatter_query failed: ${msg}` }],
+					details: { action, success: false, request: params },
+				};
+			}
 		}
 
 		const serverInfo = resolvedFile ? getLspServerForFile(config, resolvedFile) : null;
@@ -1230,6 +1780,53 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					if (!result || result.length === 0) {
 						output = "No references found";
 						useless = true;
+					} else if (params.with_context !== undefined || params.classify === true) {
+						// Augmented path — symbol-name source for the classifier comes from
+						// the queried `symbol` field, falling back to the line-text token at
+						// the requested position. Empty name disables classify (kind=read).
+						const classifyName = ((): string => {
+							if (typeof params.symbol === "string" && params.symbol.length > 0) {
+								return params.symbol.split("#")[0] ?? params.symbol;
+							}
+							return "";
+						})();
+						let classifySymbol: SymbolInformation | undefined;
+						if (params.classify === true && classifyName.length > 0) {
+							try {
+								const candidates = (await sendRequest(
+									client,
+									"workspace/symbol",
+									{ query: classifyName },
+									signal,
+								)) as SymbolInformation[] | null;
+								classifySymbol = candidates?.find(
+									candidate =>
+										candidate.name === classifyName &&
+										result.some(
+											reference =>
+												reference.uri === candidate.location.uri &&
+												reference.range.start.line === candidate.location.range.start.line,
+										),
+								);
+							} catch (err) {
+								if (err instanceof ToolAbortError || signal?.aborted) throw err;
+								logger.debug("lsp references: symbol-kind resolution failed", {
+									name: classifyName,
+									error: err instanceof Error ? err.message : String(err),
+								});
+							}
+						}
+						const ctxN = resolveContextLines(
+							typeof params.with_context === "number" || typeof params.with_context === "boolean"
+								? params.with_context
+								: undefined,
+						);
+						const enriched = ctxN !== null ? await enrichWithContext(result, ctxN) : null;
+						const classified =
+							params.classify === true
+								? await classifyReferences(result, classifyName, [], classifySymbol?.kind)
+								: null;
+						output = formatAugmentedReferences(result, this.session.cwd, enriched, classified);
 					} else {
 						const contextualReferences = result.slice(0, REFERENCE_CONTEXT_LIMIT);
 						const plainReferences = result.slice(REFERENCE_CONTEXT_LIMIT);
@@ -1245,6 +1842,20 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 								]
 							: contextualLines;
 						output = `Found ${result.length} reference(s):\n${lines.join("\n")}`;
+					}
+					if (result && result.length > 0) {
+						const hintSymbol =
+							typeof params.symbol === "string" && params.symbol.length > 0
+								? (params.symbol.split("#")[0] ?? params.symbol)
+								: "";
+						if (hintSymbol.length > 0) {
+							const wide =
+								result.length > WIDE_REFERENCES_HITS ||
+								new Set(result.map(location => location.uri)).size > WIDE_REFERENCES_FILES;
+							if (wide && (await findGraphHintTarget(this.session.cwd, hintSymbol))) {
+								output += `\n\nNext: ${formatGraphHint(hintSymbol)}`;
+							}
+						}
 					}
 					break;
 				}
@@ -1369,7 +1980,20 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 
 					if (!result || result.length === 0) {
 						output = "No symbols found";
-						useless = true;
+						if (file && /\.(c|cpp|cc|h|hpp)$/i.test(file)) {
+							const status = await checkCompdbStatus(this.session.cwd, file);
+							if (status.status !== "ok") {
+								const gradleResolution = await resolveGradleSource(this.session.cwd, file);
+								if (gradleResolution.module) {
+									output += formatGradleCompdbGapHint(gradleResolution.module.name || "<root>");
+								} else {
+									output += formatCompdbGapHint(status);
+								}
+							}
+						}
+						// Bare "no symbols" carries no information (compaction may elide); a
+						// compdb gap hint is actionable, so keep that result.
+						useless = output === "No symbols found";
 					} else {
 						const relPath = formatPathRelativeToCwd(targetFile, this.session.cwd);
 						if ("selectionRange" in result[0]) {
@@ -1422,6 +2046,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				}
 
 				case "reload": {
+					clearProtocolCache(this.session.cwd);
 					output = await reloadServer(client, serverName, signal);
 					break;
 				}
