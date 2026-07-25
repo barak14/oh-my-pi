@@ -1470,6 +1470,26 @@ export class SessionManager {
 	}
 
 	/**
+	 * Fork the transcript into a NEW session file without switching this
+	 * manager onto it (contrast {@link createBranchedSession}, which moves the
+	 * live session). `leafId` bounds the copy to the root→leaf entry path;
+	 * `null` copies no history (lineage-only fork). Flushes first so the file
+	 * reflects in-memory entries. Returns the new session file path.
+	 */
+	async forkDetached(leafId: string | null): Promise<string> {
+		if (!this.#persist || !this.#sessionFile) throw new Error("Cannot fork: session is not persisted");
+		await this.flush();
+		const manager = await SessionManager.forkFrom(this.#sessionFile, this.#cwd, this.#sessionDir, this.#storage, {
+			suppressBreadcrumb: true,
+			leafId,
+			parentSession: this.#sessionFile,
+		});
+		const sessionPath = manager.getSessionFile();
+		if (!sessionPath) throw new Error("Fork produced no session file");
+		return sessionPath;
+	}
+
+	/**
 	 * Move the session to a new working directory: relocate the session file and
 	 * artifacts on disk, update internal references, and rewrite the header cwd.
 	 */
@@ -2553,21 +2573,43 @@ export class SessionManager {
 	}
 
 	/**
-	 * Create a new session file containing only the path from root to `leafId`.
-	 * Returns the new file path, or undefined when not persisting.
+	 * Compute the root→`leafId` entry path with label entries dropped and the
+	 * labels-in-effect re-chained after the last kept entry. Shared by
+	 * `createBranchedSession` (in-place branch) and `forkFrom`'s `leafId`
+	 * truncation (detached fork). Throws when `leafId` is unknown.
 	 */
-	createBranchedSession(leafId: string): string | undefined {
-		const sourceSessionFile = this.#sessionFile;
-		const branchPath = this.getBranch(leafId);
+	#branchPathWithLabels(leafId: string): SessionEntry[] {
+		const branchPath = this.#index.pathTo(leafId);
 		if (branchPath.length === 0) throw new Error(`Entry ${leafId} not found`);
 
 		// Drop label entries from the path; recreate them fresh from the resolved map.
 		const entriesToKeep = branchPath.filter(entry => entry.type !== "label");
 		const keptIds = new Set(entriesToKeep.map(entry => entry.id));
-		const labelsToCarry: Array<{ targetId: string; label: string }> = [];
+
+		const labels: LabelEntry[] = [];
+		let parentId = entriesToKeep[entriesToKeep.length - 1]?.id ?? null;
 		for (const [targetId, label] of this.#index.labelsInEffect()) {
-			if (keptIds.has(targetId)) labelsToCarry.push({ targetId, label });
+			if (!keptIds.has(targetId)) continue;
+			const labelEntry: LabelEntry = {
+				type: "label",
+				id: generateId(new Set([...keptIds, ...labels.map(entry => entry.id)])),
+				parentId,
+				timestamp: nowIso(),
+				targetId,
+				label,
+			};
+			labels.push(labelEntry);
+			parentId = labelEntry.id;
 		}
+		return [...entriesToKeep, ...labels];
+	}
+	/**
+	 * Create a new session file containing only the path from root to `leafId`.
+	 * Returns the new file path, or undefined when not persisting.
+	 */
+	createBranchedSession(leafId: string): string | undefined {
+		const sourceSessionFile = this.#sessionFile;
+		const newEntries = this.#branchPathWithLabels(leafId);
 
 		const timestamp = nowIso();
 		const newSessionId = mintSessionId();
@@ -2584,23 +2626,8 @@ export class SessionManager {
 			additionalDirectories: this.#additionalDirectories.length > 0 ? [...this.#additionalDirectories] : undefined,
 		};
 
-		const labels: LabelEntry[] = [];
-		let parentId = entriesToKeep[entriesToKeep.length - 1]?.id ?? null;
-		for (const carried of labelsToCarry) {
-			const labelEntry: LabelEntry = {
-				type: "label",
-				id: generateId(new Set([...keptIds, ...labels.map(entry => entry.id)])),
-				parentId,
-				timestamp: nowIso(),
-				targetId: carried.targetId,
-				label: carried.label,
-			};
-			labels.push(labelEntry);
-			parentId = labelEntry.id;
-		}
-
 		this.#header = header;
-		this.#entries = [...entriesToKeep, ...labels];
+		this.#entries = newEntries;
 		this.#sessionId = newSessionId;
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
@@ -2681,7 +2708,13 @@ export class SessionManager {
 		cwd: string,
 		sessionDir?: string,
 		storage: SessionStorage = new FileSessionStorage(),
-		options?: { copyArtifacts?: boolean; suppressBreadcrumb?: boolean; sessionFile?: string },
+		options?: {
+			copyArtifacts?: boolean;
+			suppressBreadcrumb?: boolean;
+			sessionFile?: string;
+			leafId?: string | null;
+			parentSession?: string;
+		},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const manager = new SessionManager(cwd, dir, true, storage);
@@ -2695,7 +2728,7 @@ export class SessionManager {
 		const history = sourceEntries.filter(entry => entry.type !== "session") as SessionEntry[];
 		manager.#resetToNewSession(
 			{
-				parentSession: sourceHeader?.id,
+				parentSession: options?.parentSession ?? sourceHeader?.id,
 				providerPromptCacheKey: sourceHeader?.providerPromptCacheKey ?? sourceHeader?.id,
 			},
 			options?.sessionFile,
@@ -2711,6 +2744,10 @@ export class SessionManager {
 		manager.#hasTitleSlot = true;
 		manager.#entries = history;
 		manager.#index.rebuild(history);
+		if (options?.leafId !== undefined) {
+			manager.#entries = options.leafId === null ? [] : manager.#branchPathWithLabels(options.leafId);
+			manager.#index.rebuild(manager.#entries);
+		}
 		manager.sanitizeLoadedOpenAIResponsesReplayMetadata();
 		manager.#forceFileCreation = true;
 		await manager.#rewriteAtomically();

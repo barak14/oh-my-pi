@@ -813,6 +813,16 @@ export class RpcClient {
 	}
 
 	/**
+	 * Fork the transcript up to a user-message entry into a new session file
+	 * without switching this session onto it.
+	 * @returns the new session file path and the message text for composer pre-fill
+	 */
+	async fork(entryId: string): Promise<{ sessionPath: string; text: string }> {
+		const response = await this.#send({ type: "fork", entryId });
+		return this.#getData(response);
+	}
+
+	/**
 	 * Get messages available for branching.
 	 */
 	async getBranchMessages(): Promise<Array<{ entryId: string; text: string }>> {

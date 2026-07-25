@@ -1092,6 +1092,11 @@ export async function createRpcSessionHost(options: RpcSessionHostOptions): Prom
 				return success(id, result.type, result.data);
 			}
 
+			case "fork": {
+				const result = await session.forkAtEntry(command.entryId);
+				return success(id, "fork", result);
+			}
+
 			// =================================================================
 			// State
 			// =================================================================

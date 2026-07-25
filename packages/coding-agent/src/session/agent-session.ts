@@ -8617,6 +8617,48 @@ export class AgentSession {
 		}
 	}
 
+	/**
+	 * Fork the transcript up to (not including) a user-message entry into a
+	 * NEW session file, leaving this live session untouched (contrast
+	 * {@link branch}, which moves the live session onto the branched file, and
+	 * {@link fork}, which clones head and switches onto the clone). Copies the
+	 * artifact directory so artifact:// references in kept entries stay
+	 * resolvable. Returns the new session file path plus the selected
+	 * message's text so the adopting surface can prefill its composer — the
+	 * same pre-fill contract branch() uses.
+	 */
+	async forkAtEntry(entryId: string): Promise<{ sessionPath: string; text: string }> {
+		const selectedEntry = this.sessionManager.getEntry(entryId);
+		if (selectedEntry?.type !== "message" || selectedEntry.message.role !== "user") {
+			throw new Error("Invalid entry ID for forking");
+		}
+		const text = this.#extractUserMessageText(selectedEntry.message.content);
+		await this.#bash.flushPending();
+		const sourceSessionFile = this.sessionFile;
+		const sessionPath = await this.sessionManager.forkDetached(selectedEntry.parentId ?? null);
+
+		// Copy artifacts so artifact:// references in kept entries resolve.
+		if (sourceSessionFile) {
+			const oldArtifactDir = sourceSessionFile.slice(0, -6);
+			const newArtifactDir = sessionPath.slice(0, -6);
+			try {
+				const oldDirStat = await fs.promises.stat(oldArtifactDir);
+				if (oldDirStat.isDirectory()) {
+					await fs.promises.cp(oldArtifactDir, newArtifactDir, { recursive: true });
+				}
+			} catch (err) {
+				if (!isEnoent(err)) {
+					logger.warn("Failed to copy artifacts during entry fork", {
+						oldArtifactDir,
+						newArtifactDir,
+						error: err instanceof Error ? err.message : String(err),
+					});
+				}
+			}
+		}
+		return { sessionPath, text };
+	}
+
 	/** Promotes a completed /btw answer from the explicitly authorized session and leaf. */
 	async branchFromBtw(
 		question: string,

@@ -171,4 +171,77 @@ describe("SessionManager.forkFrom", () => {
 		expect(await Bun.file(path.join(forkArtifactsDir, "unrelated.txt")).exists()).toBe(false);
 		expect(await Bun.file(unrelatedFile).text()).toBe("must not be copied");
 	});
+
+	it("bounds the copied transcript to the root→leafId path (null = no history) without touching the source", async () => {
+		using tempDir = TempDir.createSync("@omp-session-fork-leaf-");
+		const previousAgentDir = getAgentDir();
+		setAgentDir(path.join(tempDir.path(), "agent"));
+		try {
+			const cwd = path.join(tempDir.path(), "project");
+			const sessionDir = path.join(tempDir.path(), "sessions");
+			await fs.mkdir(sessionDir, { recursive: true });
+			const sourceFile = path.join(sessionDir, "source.jsonl");
+			const timestamp = new Date().toISOString();
+			const header: SessionHeader = {
+				type: "session",
+				version: CURRENT_SESSION_VERSION,
+				id: "source-session",
+				timestamp,
+				cwd,
+			};
+			const message = (id: string, parentId: string | null, content: string): JsonlMessageEntry => ({
+				type: "message",
+				id,
+				parentId,
+				timestamp,
+				message: { role: "user", content, timestamp: Date.now() },
+			});
+			const label = { type: "label", id: "l1", parentId: "m3", timestamp, targetId: "m1", label: "pinned" };
+			const lines: unknown[] = [
+				header,
+				message("m1", null, "first"),
+				message("m2", "m1", "second"),
+				message("m3", "m2", "third"),
+				label,
+			];
+			const sourceText = `${lines.map(line => JSON.stringify(line)).join("\n")}\n`;
+			await Bun.write(sourceFile, sourceText);
+
+			const forked = await SessionManager.forkFrom(sourceFile, cwd, sessionDir, undefined, {
+				suppressBreadcrumb: true,
+				leafId: "m2",
+				parentSession: sourceFile,
+			});
+			const cloneFile = forked.getSessionFile();
+			if (!cloneFile) throw new Error("expected forked session file");
+
+			expect(await Bun.file(sourceFile).text()).toBe(sourceText);
+
+			const cloneEntries = await loadEntriesFromFile(cloneFile);
+			const cloneHeader = cloneEntries.find((entry): entry is SessionHeader => entry.type === "session");
+			expect(cloneHeader?.parentSession).toBe(sourceFile);
+			const messages = cloneEntries.filter((entry): entry is SessionMessageEntry => entry.type === "message");
+			expect(messages.map(entry => entry.id)).toEqual(["m1", "m2"]);
+			// The carried label re-chains after the last kept entry, keeping its target.
+			const labels = cloneEntries.filter(entry => entry.type === "label");
+			expect(labels).toHaveLength(1);
+			expect(labels[0]?.parentId).toBe("m2");
+			expect(labels[0]?.type === "label" ? labels[0].targetId : undefined).toBe("m1");
+
+			const emptyFork = await SessionManager.forkFrom(sourceFile, cwd, sessionDir, undefined, {
+				suppressBreadcrumb: true,
+				leafId: null,
+				parentSession: sourceFile,
+			});
+			const emptyFile = emptyFork.getSessionFile();
+			if (!emptyFile) throw new Error("expected lineage-only session file");
+			const emptyEntries = await loadEntriesFromFile(emptyFile);
+			expect(emptyEntries.filter(entry => entry.type === "message")).toHaveLength(0);
+			expect(emptyEntries.find((entry): entry is SessionHeader => entry.type === "session")?.parentSession).toBe(
+				sourceFile,
+			);
+		} finally {
+			setAgentDir(previousAgentDir);
+		}
+	});
 });
