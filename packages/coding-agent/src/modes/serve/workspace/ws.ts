@@ -29,6 +29,7 @@ const HELLO_FEATURES = [
 	WORKSPACE_FEATURES.gitGraph,
 	WORKSPACE_FEATURES.meta,
 	WORKSPACE_FEATURES.pty,
+	WORKSPACE_FEATURES.ptyAttach,
 	WORKSPACE_FEATURES.tasks,
 	WORKSPACE_FEATURES.lsp,
 	WORKSPACE_FEATURES.settings,
@@ -161,7 +162,10 @@ const requestHandlers: { [K in WorkspaceRequestType]: RequestHandler<K> } = {
 	"workspace.git.log.request": async (_ws, f) => ({ commits: await gitService.log(f.root, f.options) }),
 	"workspace.git.refs.request": (_ws, f) => gitService.refs(f.root),
 	"workspace.git.commit_files.request": async (_ws, f) => {
-		const [files, body] = await Promise.all([gitService.commitFiles(f.root, f.sha), gitService.commitBody(f.root, f.sha)]);
+		const [files, body] = await Promise.all([
+			gitService.commitFiles(f.root, f.sha),
+			gitService.commitBody(f.root, f.sha),
+		]);
 		return { files, body };
 	},
 	"workspace.git.commit_file_versions.request": (_ws, f) => {
@@ -323,6 +327,14 @@ const requestHandlers: { [K in WorkspaceRequestType]: RequestHandler<K> } = {
 	"workspace.pty.kill.request": (ws, f) => {
 		ptyService.kill(ws, f.ptyId);
 		return {};
+	},
+	"workspace.pty.list.request": (_ws, f) => ({ sessions: ptyService.list(f.root) }),
+	"workspace.pty.attach.request": (ws, f) => {
+		const result = ptyService.attach(ws, f.ptyId, { cols: f.cols, rows: f.rows, since: f.since });
+		// Reply before activating so the client has the slot before replay flows.
+		sendResponse(ws, f, result);
+		ptyService.activate(ws, f.ptyId);
+		return null;
 	},
 	"workspace.tasks.list.request": (_ws, f) => tasksService.list(f.root),
 	"workspace.lsp.sync.request": (_ws, f) => lspService.sync(f.root, f.path, f.content),
