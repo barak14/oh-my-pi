@@ -7,9 +7,12 @@ import { closeDb } from "./db";
 import { formatStatsDashboardUrl, startServer } from "./server";
 
 export {
+	getBehaviorDashboardStats,
 	getCostDashboardStats,
 	getDashboardStats,
 	getModelDashboardStats,
+	getRecentErrors,
+	getRecentRequests,
 	getToolDashboardStats,
 	getTotalMessageCount,
 	type SyncOptions,
@@ -28,6 +31,10 @@ export type {
 } from "./shared-types";
 export type {
 	AggregatedStats,
+	BehaviorDashboardStats,
+	BehaviorModelStats,
+	BehaviorOverallStats,
+	BehaviorTimeSeriesPoint,
 	DashboardStats,
 	FolderStats,
 	MessageStats,

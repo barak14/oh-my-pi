@@ -7,7 +7,17 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getCostDashboardStats, getDashboardStats, getModelDashboardStats, syncAllSessions } from "@oh-my-pi/omp-stats";
+import {
+	getBehaviorDashboardStats,
+	getCostDashboardStats,
+	getDashboardStats,
+	getGainDashboardStats,
+	getModelDashboardStats,
+	getRecentErrors,
+	getRecentRequests,
+	getToolDashboardStats,
+	syncAllSessions,
+} from "@oh-my-pi/omp-stats";
 import type { Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { isEnoent, isRecord, VERSION } from "@oh-my-pi/pi-utils";
 import type { SessionInfo, SessionStatus } from "../../session/session-listing";
@@ -182,6 +192,35 @@ export async function handleApi(req: Request, url: URL, ctx: ServeApiContext): P
 	if (pathname === "/api/stats/model-dashboard" && req.method === "GET") {
 		await ensureStatsSynced();
 		return Response.json(await getModelDashboardStats(url.searchParams.get("range")));
+	}
+
+	if (pathname === "/api/stats/tools" && req.method === "GET") {
+		await ensureStatsSynced();
+		return Response.json(await getToolDashboardStats(url.searchParams.get("range")));
+	}
+
+	if (pathname === "/api/stats/behavior" && req.method === "GET") {
+		await ensureStatsSynced();
+		return Response.json(await getBehaviorDashboardStats(url.searchParams.get("range")));
+	}
+
+	if (pathname === "/api/stats/gain" && req.method === "GET") {
+		await ensureStatsSynced();
+		return Response.json(await getGainDashboardStats(url.searchParams.get("range"), url.searchParams.get("project")));
+	}
+
+	if (pathname === "/api/stats/recent" && req.method === "GET") {
+		await ensureStatsSynced();
+		const limit = url.searchParams.get("limit");
+		return Response.json(await getRecentRequests(limit ? Number.parseInt(limit, 10) : undefined));
+	}
+
+	if (pathname === "/api/stats/errors" && req.method === "GET") {
+		await ensureStatsSynced();
+		const limit = url.searchParams.get("limit");
+		return Response.json(
+			await getRecentErrors(url.searchParams.get("range"), limit ? Number.parseInt(limit, 10) : undefined),
+		);
 	}
 
 	if (pathname === "/api/projects") {
