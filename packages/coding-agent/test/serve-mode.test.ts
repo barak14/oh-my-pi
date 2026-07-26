@@ -303,6 +303,34 @@ describe("serve mode", () => {
 		expect(badCwd.status).toBe(400);
 	});
 
+	it("keeps session-store reads and project deletion working after the project dir is gone", async () => {
+		// A project is just its sessions' shared cwd; the cwd itself may vanish
+		// (deleted repo, ephemeral fork worktree) while transcripts remain.
+		const ghost = path.join(tempRoot, "ghost-project");
+		fs.mkdirSync(ghost, { recursive: true });
+		await writeFixtureTranscript(ghost, "ghost fixture message");
+		fs.rmSync(ghost, { recursive: true, force: true });
+
+		// Listing history for the vanished dir is a metadata read: 200, not 400.
+		const listed = await api(`/api/sessions?cwd=${encodeURIComponent(ghost)}`);
+		expect(listed.status).toBe(200);
+		const sessionsBody = asRecord(await listed.json(), "ghost sessions body");
+		const sessions = asArray(sessionsBody.sessions, "sessions").map(entry => asRecord(entry, "session info"));
+		expect(sessions.some(info => info.firstMessage === "ghost fixture message")).toBe(true);
+
+		// Spawning a live session still requires a real directory.
+		const spawned = await api("/api/live", { method: "POST", body: JSON.stringify({ cwd: ghost }) });
+		expect(spawned.status).toBe(400);
+
+		// The phantom project can be removed even though its dir no longer exists.
+		const removed = await api(`/api/projects?cwd=${encodeURIComponent(ghost)}`, { method: "DELETE" });
+		expect(removed.status).toBe(200);
+		const projects = asRecord(await (await api("/api/projects")).json(), "projects after delete");
+		expect(asArray(projects.projects, "projects").some(entry => asRecord(entry, "project").cwd === ghost)).toBe(
+			false,
+		);
+	});
+
 	it("resumes a persisted transcript via sessionPath and replays it through get_messages", async () => {
 		const sessionPath = await writeFixtureTranscript(projectA, "resume fixture message");
 

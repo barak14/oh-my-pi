@@ -103,19 +103,31 @@ function toWireSessionInfo(info: SessionInfo): WireSessionInfo {
 	};
 }
 
-async function validateProjectDir(cwd: unknown): Promise<string | Response> {
+/**
+ * Validate the shape of a project cwd without requiring it to exist on disk.
+ * Reads and deletes over the session store must keep working after the
+ * project directory itself is gone (deleted repo, ephemeral fork worktree).
+ */
+function validateProjectPath(cwd: unknown): string | Response {
 	if (typeof cwd !== "string" || !path.isAbsolute(cwd)) {
 		return Response.json({ error: "cwd must be an absolute path" }, { status: 400 });
 	}
+	return cwd;
+}
+
+/** Validate a project cwd that must be an existing directory (opening projects, spawning sessions). */
+async function validateProjectDir(cwd: unknown): Promise<string | Response> {
+	const validated = validateProjectPath(cwd);
+	if (validated instanceof Response) return validated;
 	try {
-		const stat = await fs.stat(cwd);
+		const stat = await fs.stat(validated);
 		if (!stat.isDirectory()) {
-			return Response.json({ error: `not a directory: ${cwd}` }, { status: 400 });
+			return Response.json({ error: `not a directory: ${validated}` }, { status: 400 });
 		}
 	} catch {
-		return Response.json({ error: `directory not found: ${cwd}` }, { status: 400 });
+		return Response.json({ error: `directory not found: ${validated}` }, { status: 400 });
 	}
-	return cwd;
+	return validated;
 }
 
 async function readJsonBody(req: Request): Promise<Record<string, unknown> | Response> {
@@ -237,7 +249,7 @@ export async function handleApi(req: Request, url: URL, ctx: ServeApiContext): P
 			return Response.json({ cwd });
 		}
 		if (req.method === "DELETE") {
-			const cwd = await validateProjectDir(url.searchParams.get("cwd"));
+			const cwd = validateProjectPath(url.searchParams.get("cwd"));
 			if (cwd instanceof Response) return cwd;
 			const target = path.resolve(cwd);
 			// Tear down every live session bound to this project first.
@@ -262,7 +274,7 @@ export async function handleApi(req: Request, url: URL, ctx: ServeApiContext): P
 	}
 
 	if (pathname === "/api/sessions" && req.method === "GET") {
-		const cwd = await validateProjectDir(url.searchParams.get("cwd"));
+		const cwd = validateProjectPath(url.searchParams.get("cwd"));
 		if (cwd instanceof Response) return cwd;
 		const limitParam = url.searchParams.get("limit");
 		if (limitParam !== null) {
@@ -277,7 +289,7 @@ export async function handleApi(req: Request, url: URL, ctx: ServeApiContext): P
 	}
 
 	if (pathname === "/api/sessions" && req.method === "DELETE") {
-		const cwd = await validateProjectDir(url.searchParams.get("cwd"));
+		const cwd = validateProjectPath(url.searchParams.get("cwd"));
 		if (cwd instanceof Response) return cwd;
 		const sessionPath = url.searchParams.get("path");
 		if (!sessionPath) {
