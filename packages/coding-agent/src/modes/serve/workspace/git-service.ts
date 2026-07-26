@@ -2,9 +2,9 @@
  * Native git host capability (Electron main / Node).
  *
  * Shells out to `git` directly (no sidecar endpoint), mirroring the repo's
- * "server shells out to git" convention. Two diff scopes match the Review pane:
- * `worktree` (uncommitted vs HEAD) and `branch` (working tree vs merge-base with
- * the default branch).
+ * "server shells out to git" convention. Three diff scopes match the Review pane:
+ * `worktree` (uncommitted vs HEAD), `staged` (index vs HEAD), and `branch`
+ * (working tree vs merge-base with the default branch).
  */
 import { execFile } from "node:child_process";
 import * as fs from "node:fs/promises";
@@ -20,7 +20,20 @@ const MAX_GIT_BUFFER = 128 * 1024 * 1024;
 /** Network git operations may legitimately take several minutes. */
 const NETWORK_TIMEOUT_MS = 5 * 60 * 1000;
 
-export type GitDiffMode = "worktree" | "branch";
+export type GitDiffMode = "worktree" | "staged" | "branch";
+
+class InvalidGitRequestError extends Error {
+	readonly code = "invalid_request";
+
+	constructor(message: string) {
+		super(message);
+		this.name = "InvalidGitRequestError";
+	}
+}
+
+function assertNonEmptyPaths(paths: string[]): void {
+	if (paths.length === 0) throw new InvalidGitRequestError("paths must not be empty");
+}
 
 /** One porcelain status entry: `index`/`worktree` are the two status columns. */
 interface GitStatusEntry {
@@ -44,14 +57,22 @@ export interface DiffFile {
 	deletions: number;
 }
 
+function streamText(value: unknown): string {
+	if (typeof value === "string") return value.trim();
+	return Buffer.isBuffer(value) ? value.toString().trim() : "";
+}
+
 async function git(cwd: string, args: string[], timeout?: number): Promise<string> {
 	try {
 		const { stdout } = await execFileAsync("git", args, { cwd, maxBuffer: MAX_GIT_BUFFER, timeout });
 		return stdout;
 	} catch (error) {
-		if (error && typeof error === "object" && "stderr" in error) {
-			const stderr = error.stderr;
-			const message = typeof stderr === "string" ? stderr : Buffer.isBuffer(stderr) ? stderr.toString() : null;
+		if (error && typeof error === "object") {
+			// git explains most failures on stderr, but some (notably `commit` with
+			// an empty index, and hook rejections) write only to stdout — without
+			// that fallback the caller sees execFile's bare "Command failed".
+			const message =
+				streamText("stderr" in error ? error.stderr : null) || streamText("stdout" in error ? error.stdout : null);
 			if (message) throw new Error(message);
 		}
 		throw error;
@@ -136,6 +157,42 @@ export async function status(cwd: string): Promise<GitStatus> {
 	return { isRepo: true, branch, entries };
 }
 
+/** Stage whole paths, recursively when a path names a directory. */
+export async function stage(cwd: string, paths: string[]): Promise<void> {
+	assertNonEmptyPaths(paths);
+	await git(cwd, ["add", "--", ...paths]);
+}
+
+/** Unstage whole paths while preserving their working-tree contents. */
+export async function unstage(cwd: string, paths: string[]): Promise<void> {
+	assertNonEmptyPaths(paths);
+	try {
+		await git(cwd, ["restore", "--staged", "--", ...paths]);
+	} catch (restoreError) {
+		const [inside, head] = await Promise.all([
+			tryGit(cwd, ["rev-parse", "--is-inside-work-tree"]),
+			tryGit(cwd, ["rev-parse", "--verify", "HEAD"]),
+		]);
+		if (inside.trim() !== "true" || head.trim()) throw restoreError;
+		await git(cwd, ["rm", "--cached", "--", ...paths]);
+	}
+}
+
+/** Commit the index, optionally staging tracked changes or amending HEAD first. */
+export async function commit(
+	cwd: string,
+	message: string,
+	options: { all?: boolean; amend?: boolean } = {},
+): Promise<{ sha: string }> {
+	const args = ["commit"];
+	if (options.all) args.push("-a");
+	if (options.amend) args.push("--amend");
+	args.push("-m", message);
+	await git(cwd, args);
+	const sha = (await git(cwd, ["rev-parse", "HEAD"])).trim();
+	return { sha };
+}
+
 /**
  * Unified diff text for one scope, optionally scoped to a single path.
  *
@@ -143,6 +200,11 @@ export async function status(cwd: string): Promise<GitStatus> {
  * `branch` (working tree vs the default branch's fork point).
  */
 export async function diff(cwd: string, mode: GitDiffMode, filePath?: string): Promise<string> {
+	if (mode === "staged") {
+		const args = ["diff", "--no-ext-diff", "--cached"];
+		if (filePath) args.push("--", filePath);
+		return git(cwd, args);
+	}
 	const ref = mode === "branch" ? await mergeBase(cwd) : "HEAD";
 	// `--no-ext-diff` ignores any user-configured external difftool, which could
 	// otherwise rewrite or hang the machine-read output.
@@ -153,6 +215,10 @@ export async function diff(cwd: string, mode: GitDiffMode, filePath?: string): P
 
 /** Per-file add/delete counts for one scope (`git diff --numstat`). */
 export async function diffStat(cwd: string, mode: GitDiffMode): Promise<DiffFile[]> {
+	if (mode === "staged") {
+		const out = await git(cwd, ["diff", "--no-ext-diff", "--no-renames", "--numstat", "-z", "--cached"]);
+		return parseNumStat(out);
+	}
 	const ref = mode === "branch" ? await mergeBase(cwd) : "HEAD";
 	const out = await git(cwd, ["diff", "--no-ext-diff", "--no-renames", "--numstat", "-z", ref]);
 	return parseNumStat(out);
@@ -272,6 +338,149 @@ export async function log(cwd: string, options: GitLogOptions): Promise<GitLogCo
 	}
 	args.push(...stashBases);
 	return parseLogRecords(await git(cwd, args));
+}
+
+/** One commit that touched a path, preserving that path's historical name. */
+export interface GitFileLogEntry extends GitLogCommit {
+	path: string;
+}
+
+export interface GitFileLogOptions {
+	maxCount: number;
+	skip?: number;
+	follow?: boolean;
+}
+
+/** Parse `git log -z --name-only` output into per-path history entries. */
+export function parseFileLog(raw: string, requestedPath: string): GitFileLogEntry[] {
+	const commits: GitFileLogEntry[] = [];
+	let current: GitFileLogEntry | null = null;
+	let currentHasPath = false;
+
+	for (const record of raw.split("\0")) {
+		if (!record) continue;
+		const fields = record.split("\x1f");
+		if (fields.length === 6) {
+			const [hash, parentList, author, email, epochSeconds, subject] = fields;
+			const seconds = Number.parseInt(epochSeconds, 10);
+			if (hash && Number.isFinite(seconds)) {
+				if (current) commits.push(current);
+				current = {
+					hash,
+					parents: parentList ? parentList.split(" ").filter(Boolean) : [],
+					author,
+					email,
+					date: seconds * 1000,
+					subject,
+					path: requestedPath,
+				};
+				currentHasPath = false;
+				continue;
+			}
+		}
+		if (!current || currentHasPath) continue;
+		const historicalPath = record.startsWith("\n") ? record.slice(1) : record;
+		if (!historicalPath) continue;
+		current.path = historicalPath;
+		currentHasPath = true;
+	}
+	if (current) commits.push(current);
+	return commits;
+}
+
+/** Read newest-first history for one path, optionally following renames. */
+export async function fileLog(cwd: string, relPath: string, options: GitFileLogOptions): Promise<GitFileLogEntry[]> {
+	const args = [
+		"log",
+		"--no-color",
+		"-z",
+		"--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s",
+		"--name-only",
+		`--max-count=${options.maxCount}`,
+	];
+	if (options.skip !== undefined) args.push(`--skip=${options.skip}`);
+	if (options.follow) args.push("--follow");
+	args.push("--", relPath);
+	return parseFileLog(await git(cwd, args), relPath);
+}
+
+/** One run of consecutive lines attributed to the same commit. */
+export interface GitBlameHunk {
+	sha: string;
+	author: string;
+	email: string;
+	date: number;
+	summary: string;
+	startLine: number;
+	lineCount: number;
+}
+
+interface GitBlameMetadata {
+	author: string;
+	email: string;
+	date: number;
+	summary: string;
+}
+
+const BLAME_HEADER = /^([0-9a-f]+) \d+ (\d+)(?: \d+)?$/;
+
+/** Parse `git blame --porcelain` into consecutive per-commit runs. */
+export function parseBlamePorcelain(raw: string): GitBlameHunk[] {
+	const hunks: GitBlameHunk[] = [];
+	const metadataBySha = new Map<string, GitBlameMetadata>();
+	const lines = raw.split("\n");
+	let index = 0;
+
+	while (index < lines.length) {
+		const header = BLAME_HEADER.exec(lines[index]);
+		if (!header) {
+			index++;
+			continue;
+		}
+		const sha = header[1];
+		const startLine = Number.parseInt(header[2], 10);
+		const cached = metadataBySha.get(sha);
+		let author = cached?.author;
+		let email = cached?.email;
+		let date = cached?.date;
+		let summary = cached?.summary;
+		index++;
+
+		while (index < lines.length && !lines[index].startsWith("\t") && !BLAME_HEADER.test(lines[index])) {
+			const line = lines[index];
+			if (line.startsWith("author ")) {
+				author = line.slice("author ".length);
+			} else if (line.startsWith("author-mail ")) {
+				const mail = line.slice("author-mail ".length);
+				email = mail.startsWith("<") && mail.endsWith(">") ? mail.slice(1, -1) : mail;
+			} else if (line.startsWith("author-time ")) {
+				const seconds = Number.parseInt(line.slice("author-time ".length), 10);
+				if (Number.isFinite(seconds)) date = seconds * 1000;
+			} else if (line.startsWith("summary ")) {
+				summary = line.slice("summary ".length);
+			}
+			index++;
+		}
+		if (index < lines.length && lines[index].startsWith("\t")) index++;
+		if (author === undefined || email === undefined || date === undefined || summary === undefined) continue;
+
+		metadataBySha.set(sha, { author, email, date, summary });
+		const previous = hunks[hunks.length - 1];
+		if (previous && previous.sha === sha && previous.startLine + previous.lineCount === startLine) {
+			previous.lineCount++;
+		} else {
+			hunks.push({ sha, author, email, date, summary, startLine, lineCount: 1 });
+		}
+	}
+	return hunks;
+}
+
+/** Attribute each line of a path at a revision or in the current worktree. */
+export async function blame(cwd: string, relPath: string, sha?: string): Promise<GitBlameHunk[]> {
+	const args = ["blame", "--porcelain"];
+	if (sha) args.push(sha);
+	args.push("--", relPath);
+	return parseBlamePorcelain(await git(cwd, args));
 }
 
 /** Read graph decorations and the checked-out HEAD in three parallel git calls. */
@@ -516,11 +725,33 @@ export async function aheadBehind(cwd: string): Promise<{ ahead: number; behind:
 }
 
 /**
- * Fetch both sides of a file's diff: the base revision (HEAD for `worktree`, the
- * merge-base for `branch`) versus the current working tree. Missing sides come
- * back empty (new file → no original; deleted file → no modified).
+ * Fetch both sides of a file's diff: HEAD versus the index for `staged`;
+ * otherwise the base revision (HEAD for `worktree`, the merge-base for
+ * `branch`) versus the current working tree. Missing sides come back empty
+ * (new file → no original; deleted file → no modified).
  */
 export async function fileVersions(cwd: string, mode: GitDiffMode, relPath: string): Promise<FileVersions> {
+	if (mode === "staged") {
+		const mime = imageMimeForPath(relPath);
+		if (mime) {
+			const [originalBytes, modifiedBytes] = await Promise.all([
+				gitBuffer(cwd, ["show", `HEAD:${relPath}`]),
+				gitBuffer(cwd, ["show", `:${relPath}`]),
+			]);
+			const toUrl = (bytes: Buffer | null): string | null =>
+				bytes && bytes.length > 0 ? `data:${mime};base64,${bytes.toString("base64")}` : null;
+			return {
+				original: "",
+				modified: "",
+				image: { original: toUrl(originalBytes), modified: toUrl(modifiedBytes), mime },
+			};
+		}
+		const [original, modified] = await Promise.all([
+			tryGit(cwd, ["show", `HEAD:${relPath}`]),
+			tryGit(cwd, ["show", `:${relPath}`]),
+		]);
+		return { original, modified };
+	}
 	const ref = mode === "branch" ? await mergeBase(cwd) : "HEAD";
 	const mime = imageMimeForPath(relPath);
 	if (mime) {

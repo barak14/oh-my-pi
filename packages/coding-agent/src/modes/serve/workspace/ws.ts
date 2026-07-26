@@ -27,6 +27,9 @@ const HELLO_FEATURES = [
 	WORKSPACE_FEATURES.git,
 	WORKSPACE_FEATURES.search,
 	WORKSPACE_FEATURES.gitGraph,
+	WORKSPACE_FEATURES.gitStaging,
+	WORKSPACE_FEATURES.gitFileLog,
+	WORKSPACE_FEATURES.gitBlame,
 	WORKSPACE_FEATURES.meta,
 	WORKSPACE_FEATURES.pty,
 	WORKSPACE_FEATURES.ptyAttach,
@@ -150,6 +153,17 @@ const requestHandlers: { [K in WorkspaceRequestType]: RequestHandler<K> } = {
 		return {};
 	},
 	"workspace.git.status.request": (_ws, f) => gitService.status(f.root),
+	"workspace.git.stage.request": async (_ws, f) => {
+		for (const relPath of f.paths) assertRelativePathInside(f.root, relPath);
+		await gitService.stage(f.root, f.paths);
+		return {};
+	},
+	"workspace.git.unstage.request": async (_ws, f) => {
+		for (const relPath of f.paths) assertRelativePathInside(f.root, relPath);
+		await gitService.unstage(f.root, f.paths);
+		return {};
+	},
+	"workspace.git.commit.request": (_ws, f) => gitService.commit(f.root, f.message, { all: f.all, amend: f.amend }),
 	"workspace.git.diff.request": async (_ws, f) => {
 		assertRelativePathInside(f.root, f.path);
 		return { diff: await gitService.diff(f.root, f.mode, f.path) };
@@ -159,7 +173,21 @@ const requestHandlers: { [K in WorkspaceRequestType]: RequestHandler<K> } = {
 		assertRelativePathInside(f.root, f.path);
 		return gitService.fileVersions(f.root, f.mode, f.path);
 	},
+	"workspace.git.blame.request": async (_ws, f) => {
+		assertRelativePathInside(f.root, f.path);
+		return { hunks: await gitService.blame(f.root, f.path, f.sha) };
+	},
 	"workspace.git.log.request": async (_ws, f) => ({ commits: await gitService.log(f.root, f.options) }),
+	"workspace.git.file_log.request": async (_ws, f) => {
+		assertRelativePathInside(f.root, f.path);
+		return {
+			commits: await gitService.fileLog(f.root, f.path, {
+				maxCount: f.maxCount,
+				skip: f.skip,
+				follow: f.follow,
+			}),
+		};
+	},
 	"workspace.git.refs.request": (_ws, f) => gitService.refs(f.root),
 	"workspace.git.commit_files.request": async (_ws, f) => {
 		const [files, body] = await Promise.all([
