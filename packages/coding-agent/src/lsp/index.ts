@@ -14,6 +14,7 @@ export {
 export { LspTool } from "./tool";
 export type { LspToolDetails } from "./types";
 export type {
+	DeferredDiagnosticsRecheck,
 	WritethroughCallback,
 	WritethroughDeferredHandle,
 	WritethroughOptions,

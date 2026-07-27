@@ -139,9 +139,9 @@ export type ImageAttachmentEntry = {
 export interface DeferredDiagnosticsEntry {
 	/** Absolute path the diagnostics belong to (the renderer shortens it). */
 	path: string;
-	/** One-line severity summary, e.g. "2 errors". */
+	/** One-line severity summary of the raw snapshot, e.g. "2 errors". */
 	summary: string;
-	/** Formatted, ready-to-display diagnostic lines. */
+	/** Formatted raw snapshot lines (details sidecar; render uses {@link commitForDelivery}). */
 	messages: string[];
 	/** True when any message is error severity. */
 	errored: boolean;
@@ -151,6 +151,23 @@ export interface DeferredDiagnosticsEntry {
 	 * sees diagnostics for stale content.
 	 */
 	isStale(): boolean;
+	/**
+	 * Evaluated after {@link isStale} at injection time. Returns true when the
+	 * entry is forward-ref-only (unresolved-symbol/arity residue of mid-feature
+	 * work) and other files were mutated after it was enqueued — a cross-file
+	 * edit may have already resolved it, so the frozen snapshot can't be
+	 * trusted. The entry is dropped and a background re-fetch re-enqueues the
+	 * current truth instead (nothing re-enqueues when it comes back clean).
+	 */
+	deferForRecheck(): boolean;
+	/**
+	 * Commit this entry to the session dedup ledger and return the effective
+	 * render payload. Called exactly once, at delivery time — never at enqueue —
+	 * so dropped entries (stale/recheck) don't mark identities as seen and
+	 * suppress the same still-real diagnostics on a later edit. Returns null
+	 * when every message was already surfaced through another path.
+	 */
+	commitForDelivery(): { summary: string; messages: string[] } | null;
 }
 
 /** Session context for tool factories */
@@ -411,6 +428,11 @@ export interface ToolSession {
 	bumpFileMutationVersion?(path: string): number;
 	/** Read the current session-global mutation counter for `path` (0 if never mutated). */
 	getFileMutationVersion?(path: string): number;
+	/** Monotonic counter bumped on every file mutation regardless of path. Late-
+	 *  diagnostics recheck compares it against its enqueue-time value to detect
+	 *  that *other* files changed (a cross-file edit may have resolved a
+	 *  forward-ref diagnostic the frozen snapshot still reports). */
+	getGlobalMutationEpoch?(): number;
 	/** Get the active OpenTelemetry config so subagent dispatch can forward
 	 *  the parent's tracer/hooks with the subagent's own identity stamped. */
 	getTelemetry?: () => AgentTelemetryConfig | undefined;

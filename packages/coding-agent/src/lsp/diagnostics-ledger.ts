@@ -12,6 +12,19 @@ export class DiagnosticsLedger {
 	/** editedPath → (importerFile → identity set) from the last reduce. */
 	readonly #seenImporters = new Map<string, Map<string, Set<string>>>();
 
+	/**
+	 * Pure peek: would `reduce` surface anything new for these messages?
+	 * Unlike {@link reduce} this never commits — late-diagnostics entries use
+	 * it at enqueue time so a dropped (stale/rechecked) entry doesn't mark its
+	 * identities as seen and suppress the same still-real diagnostics later.
+	 */
+	hasFresh(absPath: string, messages: readonly string[]): boolean {
+		if (messages.length === 0) return false;
+		const previous = this.#seen.get(absPath);
+		if (!previous) return true;
+		return messages.some(message => !previous.has(diagnosticIdentity(message)));
+	}
+
 	reduce(absPath: string, result: FileDiagnosticsResult): FileDiagnosticsResult {
 		const previous = this.#seen.get(absPath);
 		const currentIdentities = new Set<string>();

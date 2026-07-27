@@ -245,22 +245,28 @@ function buildLateDiagnosticsBatchMessage(
 	entries: DeferredDiagnosticsEntry[],
 ): CustomMessage<LateDiagnosticsDetails> | null {
 	if (entries.length === 0) return null;
-	// Rendered content demotes forward-ref diagnostics (compact block);
-	// the details sidecar keeps the raw messages.
-	const files = entries.map(entry => ({
-		path: entry.path,
-		summary: entry.summary,
-		messages: tierMessagesForFeedback(entry.messages),
-		errored: entry.errored,
-	}));
-	const details: LateDiagnosticsDetails = {
-		files: entries.map(entry => ({
+	// Rendered content commits the dedup ledger now (delivery is assured) and
+	// demotes forward-ref diagnostics (compact block); the details sidecar
+	// keeps the raw snapshot messages.
+	const files: Array<{ path: string; summary: string; messages: string[]; errored: boolean }> = [];
+	const details: LateDiagnosticsDetails = { files: [] };
+	for (const entry of entries) {
+		const effective = entry.commitForDelivery();
+		if (effective === null) continue;
+		files.push({
+			path: entry.path,
+			summary: effective.summary,
+			messages: tierMessagesForFeedback(effective.messages),
+			errored: entry.errored,
+		});
+		details.files.push({
 			path: entry.path,
 			summary: entry.summary,
 			errored: entry.errored,
 			messages: entry.messages,
-		})),
-	};
+		});
+	}
+	if (files.length === 0) return null;
 	return {
 		role: "custom",
 		customType: LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
@@ -1668,9 +1674,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		// Per-path mutation counter shared across edit/write tools. Late-diagnostics
 		// entries capture it at fetch time and are dropped at injection if a newer
-		// mutation (any tool) bumped it in the meantime.
+		// mutation (any tool) bumped it in the meantime. The global epoch advances on
+		// every mutation regardless of path so forward-ref-only late entries can
+		// detect "the world changed since this snapshot" and re-verify before delivery.
 		const fileMutationVersions = new Map<string, number>();
 		const disposeCallbacks = new Set<() => void>();
+		let globalMutationEpoch = 0;
 		const activeToolNames = new Set<string>();
 		const toolRegistry = new Map<string, Tool>();
 		const setActiveToolNames = (names: Iterable<string>): void => {
@@ -1765,9 +1774,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			bumpFileMutationVersion: path => {
 				const next = (fileMutationVersions.get(path) ?? 0) + 1;
 				fileMutationVersions.set(path, next);
+				globalMutationEpoch += 1;
 				return next;
 			},
 			getFileMutationVersion: path => fileMutationVersions.get(path) ?? 0,
+			getGlobalMutationEpoch: () => globalMutationEpoch,
 			getTodoPhases: () => session.getTodoPhases(),
 			setTodoPhases: phases => session.setTodoPhases(phases),
 			getCheckpointState: () => session.getCheckpointState(),
@@ -3643,7 +3654,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		});
 		session.yieldQueue.register<DeferredDiagnosticsEntry>(LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE, {
 			build: buildLateDiagnosticsBatchMessage,
-			isStale: entry => entry.isStale(),
+			// Two drop verdicts: superseded by a newer same-file mutation, or a
+			// forward-ref-only snapshot invalidated by cross-file edits — the latter
+			// re-fetches in the background and re-enqueues only what's still true.
+			isStale: entry => entry.isStale() || entry.deferForRecheck(),
 		});
 
 		// Attach the live session to the pre-registered ref so peers can route IRC

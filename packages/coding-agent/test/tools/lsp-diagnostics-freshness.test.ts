@@ -655,6 +655,84 @@ describe("LSP diagnostics freshness", () => {
 		expect(await Bun.file(filePath).text()).toBe("export const value: number = 'x';\n");
 	});
 
+	it("re-verifies a deferred forward-ref result against the server before redelivery", async () => {
+		const filePath = path.join(tempDir.path(), "forward-ref.ts");
+		const uri = fileToUri(filePath);
+		const client = createClient(tempDir.path(), TEST_SERVER);
+		const clock = new VirtualClock(Date.now());
+		installVirtualTime(clock);
+
+		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["test-lsp", TEST_SERVER]]);
+		vi.spyOn(lspClient, "getOrCreateClient").mockResolvedValue(client);
+		vi.spyOn(lspClient, "syncContent").mockImplementation(async (mockClient, syncedFilePath) => {
+			const syncedUri = fileToUri(syncedFilePath);
+			mockClient.openFiles.set(syncedUri, { version: 1, languageId: "typescript" });
+		});
+		vi.spyOn(lspClient, "notifySaved").mockImplementation(async mockClient => {
+			clock.in(2000, () => {
+				const forwardRef = createDiagnostic("Cannot find name 'NewThing'.");
+				forwardRef.code = 2304;
+				publishDiagnostics(mockClient, uri, [forwardRef], null);
+			});
+		});
+
+		const entries: DeferredDiagnosticsEntry[] = [];
+		let enqueueGate = Promise.withResolvers<void>();
+		const mutationVersions = new Map<string, number>();
+		let globalEpoch = 0;
+		const session: ToolSession = {
+			cwd: tempDir.path(),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({
+				"lsp.formatOnWrite": false,
+				"lsp.diagnosticsOnWrite": true,
+				"lsp.diagnosticsDeduplicate": true,
+			}),
+			enableLsp: true,
+			queueDeferredDiagnostics: entry => {
+				entries.push(entry);
+				enqueueGate.resolve();
+				enqueueGate = Promise.withResolvers<void>();
+			},
+			bumpFileMutationVersion: target => {
+				const version = (mutationVersions.get(target) ?? 0) + 1;
+				mutationVersions.set(target, version);
+				globalEpoch += 1;
+				return version;
+			},
+			getFileMutationVersion: target => mutationVersions.get(target) ?? 0,
+			getGlobalMutationEpoch: () => globalEpoch,
+		};
+
+		const firstArrival = enqueueGate.promise;
+		await new WriteTool(session).execute("write-forward-ref", {
+			path: filePath,
+			content: "export const usage = NewThing;\n",
+		});
+		await firstArrival;
+		const late = entries[0]!;
+		expect(late.messages.some(message => message.includes("(2304)"))).toBe(true);
+
+		// A different file was edited after the snapshot; the server still
+		// reports the forward ref, so the recheck must redeliver it truthfully
+		// through the real fetch machinery instead of trusting the snapshot.
+		session.bumpFileMutationVersion!(path.join(tempDir.path(), "other.ts"));
+		const redelivery = enqueueGate.promise;
+		expect(late.isStale()).toBe(false);
+		expect(late.deferForRecheck()).toBe(true);
+		await redelivery;
+
+		expect(entries).toHaveLength(2);
+		const redelivered = entries[1]!;
+		expect(redelivered.messages.some(message => message.includes("NewThing"))).toBe(true);
+		// The world went quiet after the recheck: the entry now delivers.
+		expect(redelivered.deferForRecheck()).toBe(false);
+		expect(redelivered.commitForDelivery()).not.toBeNull();
+	});
+
 	it("suppresses TypeScript project diagnostics for orphan files but keeps syntax errors", async () => {
 		const server: ServerConfig = {
 			...TEST_SERVER,
