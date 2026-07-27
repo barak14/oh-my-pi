@@ -764,11 +764,29 @@ describe("LSP diagnostics freshness", () => {
 					"Cannot find name 'Bun'. Do you need to install type definitions for Bun?",
 				);
 				bunDiagnostic.code = 2867;
+				// The `types`-field half of the Bun pair — what a scratch script that
+				// only touches `Bun.*` globals (no bun: import) actually emits.
+				const bunTypesFieldDiagnostic = createDiagnostic(
+					"Cannot find name 'Bun'. Do you need to install type definitions for Bun? Try `npm i --save-dev @types/bun` and then add 'bun' to the types field in your tsconfig.",
+				);
+				bunTypesFieldDiagnostic.code = 2868;
+				// The other side of the line: an `await` complaint that describes the
+				// code rather than the missing config must survive the orphan filter.
+				const awaitMisuseDiagnostic = createDiagnostic(
+					"'await' expressions are only allowed within async functions and at the top levels of modules.",
+				);
+				awaitMisuseDiagnostic.code = 1308;
 				const syntaxDiagnostic = createDiagnostic("';' expected.");
 				syntaxDiagnostic.code = 1005;
 				mockClient.diagnostics.set(uri, {
 					version: 1,
-					diagnostics: [moduleDiagnostic, bunDiagnostic, syntaxDiagnostic],
+					diagnostics: [
+						moduleDiagnostic,
+						bunDiagnostic,
+						bunTypesFieldDiagnostic,
+						awaitMisuseDiagnostic,
+						syntaxDiagnostic,
+					],
 				});
 				mockClient.diagnosticsVersion += 1;
 			});
@@ -780,6 +798,8 @@ describe("LSP diagnostics freshness", () => {
 			expect(result?.errored).toBe(true);
 			expect(result?.messages.some(message => message.includes("bun:sqlite"))).toBe(false);
 			expect(result?.messages.some(message => message.includes("Cannot find name 'Bun'"))).toBe(false);
+			expect(result?.messages.some(message => message.includes("types field in your tsconfig"))).toBe(false);
+			expect(result?.messages.some(message => message.includes("only allowed within async functions"))).toBe(true);
 			expect(result?.messages.some(message => message.includes("';' expected."))).toBe(true);
 			expect(await Bun.file(filePath).text()).toBe('import { Database } from "bun:sqlite";\nawait Bun.sleep(1)\n');
 		} finally {
