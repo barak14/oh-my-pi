@@ -110,12 +110,22 @@ function fileTypeToKind(fileType: FileType): FsEntryKind {
  * One directory level, directories first then files, each alphabetical. Backed
  * by the native workspace scan: gitignore-aware, with `.git`/`node_modules` and
  * build outputs (`dist`/`build`/`.next`) never listed. Dotfiles listed when
- * `showHidden`. VS Code `files.exclude` globs are always applied (they hide
- * project files by intent, independent of the dotfile toggle).
+ * `showHidden`. `showIgnored` additionally lifts the gitignore and vendor-dir
+ * pruning, so a client can deliberately walk into `node_modules` (`.git` stays
+ * pruned either way); it is per-listing and lazy — only the directory actually
+ * expanded is enumerated, which is why the whole-tree {@link index} and search
+ * scans below never take it. VS Code `files.exclude` globs are always applied
+ * (they hide project files by intent, independent of both toggles).
  */
-export async function list(root: string, relative: string, showHidden = true): Promise<FsEntry[]> {
+export async function list(root: string, relative: string, showHidden = true, showIgnored = false): Promise<FsEntry[]> {
 	const dir = resolveInside(root, relative || ".");
-	const { entries } = await listWorkspace({ path: dir, maxDepth: 1, hidden: showHidden, gitignore: true });
+	const { entries } = await listWorkspace({
+		path: dir,
+		maxDepth: 1,
+		hidden: showHidden,
+		gitignore: !showIgnored,
+		skipVendorDirs: !showIgnored,
+	});
 	const mapped = entries.map(
 		(entry: GlobMatch): FsEntry => ({
 			name: entry.path.split("/").at(-1) ?? entry.path,

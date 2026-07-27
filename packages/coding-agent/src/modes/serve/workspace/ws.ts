@@ -131,7 +131,9 @@ type RequestHandler<K extends WorkspaceRequestType> = (
  */
 const requestHandlers: { [K in WorkspaceRequestType]: RequestHandler<K> } = {
 	"workspace.hello.request": () => ({ serverVersion: VERSION, features: HELLO_FEATURES }),
-	"workspace.fs.list.request": async (_ws, f) => ({ entries: await fsService.list(f.root, f.path, f.showHidden) }),
+	"workspace.fs.list.request": async (_ws, f) => ({
+		entries: await fsService.list(f.root, f.path, f.showHidden, f.showIgnored),
+	}),
 	"workspace.fs.read.request": (_ws, f) => fsService.read(f.root, f.path),
 	"workspace.fs.write.request": (_ws, f) => fsService.write(f.root, f.path, f.content, f.ifMtime),
 	"workspace.fs.read_media.request": (_ws, f) => fsService.readMedia(f.root, f.path),

@@ -1364,6 +1364,13 @@ export interface ListWorkspaceOptions {
   /** Respect .gitignore files. Default: true. */
   gitignore?: boolean
   /**
+   * Prune the built-in non-source directories ({@link EXCLUDED_DIRS}:
+   * node_modules, dist, build, target, …). Turn off to list a vendor
+   * directory the caller deliberately wants to show, e.g. an explorer tree
+   * with "show ignored" enabled. `.git` is always pruned. Default: true.
+   */
+  skipVendorDirs?: boolean
+  /**
    * Also surface AGENTS.md files in directories at depth 1..=4, even when
    * gitignore would otherwise hide the file. Walks deeper than `maxDepth`
    * to find them. Default: false.

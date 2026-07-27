@@ -26,9 +26,11 @@ const AGENTS_MD_MAX_DEPTH: usize = 4;
 const AGENTS_MD_LIMIT: usize = 200;
 const MAX_ENTRIES: usize = 100_000;
 
-/// Directory names pruned during traversal. The TypeScript caller no longer has
-/// to plumb this list through; it lives here so a single source of truth
-/// governs what counts as a non-source directory in startup scans.
+/// Directory names pruned during traversal when `skipVendorDirs` is set (the
+/// default). The TypeScript caller no longer has to plumb this list through; it
+/// lives here so a single source of truth governs what counts as a non-source
+/// directory in startup scans. `.git` is pruned unconditionally and is listed
+/// here only so the post-walk filter agrees with the walker.
 const EXCLUDED_DIRS: &[&str] = &[
 	"node_modules",
 	".git",
@@ -57,6 +59,11 @@ pub struct ListWorkspaceOptions<'env> {
 	pub hidden:            Option<bool>,
 	/// Respect .gitignore files. Default: true.
 	pub gitignore:         Option<bool>,
+	/// Prune the built-in non-source directories ({@link EXCLUDED_DIRS}:
+	/// node_modules, dist, build, target, …). Turn off to list a vendor
+	/// directory the caller deliberately wants to show, e.g. an explorer tree
+	/// with "show ignored" enabled. `.git` is always pruned. Default: true.
+	pub skip_vendor_dirs:  Option<bool>,
 	/// Also surface AGENTS.md files in directories at depth 1..=4, even when
 	/// gitignore would otherwise hide the file. Walks deeper than `maxDepth`
 	/// to find them. Default: false.
@@ -85,6 +92,7 @@ struct WorkspaceConfig {
 	walk_max_depth:    usize,
 	include_hidden:    bool,
 	use_gitignore:     bool,
+	skip_vendor_dirs:  bool,
 	collect_agents_md: bool,
 }
 
@@ -93,7 +101,7 @@ fn build_workspace_walk_request(config: &WorkspaceConfig) -> pi_walker::WalkRequ
 		.hidden(config.include_hidden)
 		.gitignore(config.use_gitignore)
 		.skip_git(true)
-		.skip_node_modules(true)
+		.skip_node_modules(config.skip_vendor_dirs)
 		.follow_links(pi_walker::FollowLinks::Never)
 		.detail(pi_walker::WalkDetail::Full)
 		.order(pi_walker::WalkOrder::Path)
@@ -125,7 +133,14 @@ fn is_file_or_file_symlink(path: &Path, file_type: FileType) -> bool {
 	}
 }
 
-fn is_excluded_workspace_entry(relative: &str, file_type: FileType) -> bool {
+/// Entries the workspace scan never surfaces. `.DS_Store` is always dropped;
+/// the vendor-directory list applies only when the caller asked for it, so a
+/// deliberate "show ignored" listing can reach inside `node_modules`.
+fn is_excluded_workspace_entry(
+	relative: &str,
+	file_type: FileType,
+	skip_vendor_dirs: bool,
+) -> bool {
 	let mut components = relative
 		.split('/')
 		.filter(|component| !component.is_empty())
@@ -133,6 +148,9 @@ fn is_excluded_workspace_entry(relative: &str, file_type: FileType) -> bool {
 	while let Some(component) = components.next() {
 		if component == ".DS_Store" {
 			return true;
+		}
+		if !skip_vendor_dirs {
+			continue;
 		}
 		let is_final_component = components.peek().is_none();
 		if EXCLUDED_DIR_SET.contains(component) && (!is_final_component || file_type == FileType::Dir)
@@ -195,7 +213,7 @@ fn run_list_workspace(
 
 	for entry in outcome.entries {
 		let file_type = iofs::from_walker_file_type(entry.file_type);
-		if is_excluded_workspace_entry(&entry.path, file_type) {
+		if is_excluded_workspace_entry(&entry.path, file_type, config.skip_vendor_dirs) {
 			continue;
 		}
 
@@ -247,6 +265,7 @@ pub fn list_workspace(options: ListWorkspaceOptions<'_>) -> task::Promise<ListWo
 		max_depth,
 		hidden,
 		gitignore,
+		skip_vendor_dirs,
 		collect_agents_md,
 		timeout_ms,
 		signal,
@@ -268,6 +287,7 @@ pub fn list_workspace(options: ListWorkspaceOptions<'_>) -> task::Promise<ListWo
 				walk_max_depth,
 				include_hidden: hidden.unwrap_or(false),
 				use_gitignore: gitignore.unwrap_or(true),
+				skip_vendor_dirs: skip_vendor_dirs.unwrap_or(true),
 				collect_agents_md,
 			},
 			ct,

@@ -239,6 +239,49 @@ describe("workspace websocket dispatcher", () => {
 		}
 	});
 
+	it("lists gitignored and vendor entries only when showIgnored is set", async () => {
+		await createGitRepo(project);
+		await fs.writeFile(path.join(project, ".gitignore"), "secret.txt\n");
+		await fs.writeFile(path.join(project, "secret.txt"), "ignored by git\n");
+		await fs.mkdir(path.join(project, "node_modules", "left-pad"), { recursive: true });
+		await fs.writeFile(path.join(project, "node_modules", "left-pad", "index.js"), "module.exports = 1;\n");
+		const probe = await connectWorkspaceWs(baseUrl, TOKEN);
+		try {
+			const names = async (showIgnored?: boolean) => {
+				const listed = await rpc(probe, "workspace.fs.list.request", {
+					root: project,
+					path: "",
+					showHidden: true,
+					...(showIgnored === undefined ? {} : { showIgnored }),
+				});
+				return asArray(listed.entries, "fs.list entries").map(entry => asRecord(entry, "entry").name);
+			};
+
+			const shown = await names();
+			expect(shown).not.toContain("node_modules");
+			expect(shown).not.toContain("secret.txt");
+
+			const all = await names(true);
+			expect(all).toContain("node_modules");
+			expect(all).toContain("secret.txt");
+			// `.git` is pruned on both paths — showIgnored opens vendor trees, not repo internals.
+			expect(shown).not.toContain(".git");
+			expect(all).not.toContain(".git");
+
+			const inside = await rpc(probe, "workspace.fs.list.request", {
+				root: project,
+				path: "node_modules/left-pad",
+				showHidden: true,
+				showIgnored: true,
+			});
+			expect(asArray(inside.entries, "nested entries").map(entry => asRecord(entry, "entry").name)).toEqual([
+				"index.js",
+			]);
+		} finally {
+			probe.ws.close();
+		}
+	});
+
 	it("routes LSP frames without requiring a language server", async () => {
 		await fs.writeFile(path.join(project, "document.xyz"), "no matching server\n");
 		const probe = await connectWorkspaceWs(baseUrl, TOKEN);

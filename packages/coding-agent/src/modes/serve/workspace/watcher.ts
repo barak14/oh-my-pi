@@ -37,10 +37,16 @@ export interface WorkspaceWatcher {
 
 /**
  * Directories and files never worth watching. Mirrors the gitignore-aware
- * exclusions the native tree/index scans already apply, so watch events line up
- * with what the explorer and fuzzy index actually show. Glob form (`**​/x/**`)
- * is required: a bare `node_modules` only matches the root copy, not the
- * per-package `node_modules` a monorepo is full of.
+ * exclusions the native tree/index scans apply by default, so watch events line
+ * up with what the explorer and fuzzy index normally show. Glob form
+ * (`**​/x/**`) is required: a bare `node_modules` only matches the root copy,
+ * not the per-package `node_modules` a monorepo is full of.
+ *
+ * Watching and listing are deliberately separate axes: a client that asks for
+ * `showIgnored` can expand `node_modules` in the tree, but it is still never
+ * watched — the whole point of the list is that registering inotify watches
+ * across a vendor tree is what stalled the main thread. Such a directory shows
+ * a snapshot that goes stale until the next explicit refresh.
  */
 const IGNORE_DIRS = [
 	"node_modules",
