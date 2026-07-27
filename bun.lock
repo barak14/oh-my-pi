@@ -352,6 +352,7 @@
   },
   "overrides": {
     "@ark/schema": "0.56.2",
+    "lightningcss": "1.32.0",
   },
   "catalog": {
     "@babel/generator": "^7.29.7",
