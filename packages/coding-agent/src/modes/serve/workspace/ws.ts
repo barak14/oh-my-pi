@@ -177,7 +177,8 @@ const requestHandlers: { [K in WorkspaceRequestType]: RequestHandler<K> } = {
 	},
 	"workspace.git.blame.request": async (_ws, f) => {
 		assertRelativePathInside(f.root, f.path);
-		return { hunks: await gitService.blame(f.root, f.path, f.sha) };
+		const [hunks, viewer] = await Promise.all([gitService.blame(f.root, f.path, f.sha), gitService.identity(f.root)]);
+		return { hunks, viewer: viewer ?? undefined };
 	},
 	"workspace.git.log.request": async (_ws, f) => ({ commits: await gitService.log(f.root, f.options) }),
 	"workspace.git.file_log.request": async (_ws, f) => {

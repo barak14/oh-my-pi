@@ -483,6 +483,18 @@ export async function blame(cwd: string, relPath: string, sha?: string): Promise
 	return parseBlamePorcelain(await git(cwd, args));
 }
 
+/** The repo's configured commit identity; null when git has neither name nor email. */
+export async function identity(cwd: string): Promise<{ name: string; email: string } | null> {
+	const [name, email] = await Promise.all([
+		tryGit(cwd, ["config", "--get", "user.name"]),
+		tryGit(cwd, ["config", "--get", "user.email"]),
+	]);
+	const trimmedName = name.trim();
+	const trimmedEmail = email.trim();
+	if (!trimmedName && !trimmedEmail) return null;
+	return { name: trimmedName, email: trimmedEmail };
+}
+
 /** Read graph decorations and the checked-out HEAD in three parallel git calls. */
 export async function refs(cwd: string): Promise<{ refs: GitRef[]; head: string | null; headBranch: string | null }> {
 	// `for-each-ref` uses `%xx` (not pretty-format's `%xXX`) for control-byte
