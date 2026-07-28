@@ -192,6 +192,7 @@ describe("workspace websocket dispatcher", () => {
 			expect(hello.error).toBeNull();
 			expect(hello.features).toEqual([
 				"fs",
+				"fs_mutate",
 				"git",
 				"search",
 				"git_graph",

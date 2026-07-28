@@ -92,6 +92,20 @@ export class MtimeConflictError extends Error {
 	}
 }
 
+/**
+ * Thrown when a tree mutation is refused for a client-fixable reason (the target
+ * already exists, or the workspace root itself is the target). The `code` is what
+ * the workspace socket maps onto the `invalid_request` error code.
+ */
+export class InvalidMutationError extends Error {
+	readonly code = "invalid_request";
+
+	constructor(message: string) {
+		super(message);
+		this.name = "InvalidMutationError";
+	}
+}
+
 /** Map the native {@link FileType} enum onto the renderer-facing entry kind. */
 function fileTypeToKind(fileType: FileType): FsEntryKind {
 	switch (fileType) {
@@ -191,6 +205,77 @@ export async function write(root: string, relative: string, content: string, ifM
 	invalidateFsScanCache(file);
 	const stat = await fs.stat(file);
 	return { mtime: stat.mtimeMs };
+}
+
+/**
+ * Resolve a mutation target inside `root` and refuse the root itself: creating,
+ * renaming, copying or deleting the workspace directory is never a tree edit the
+ * explorer should be able to ask for.
+ */
+function resolveMutable(root: string, relative: string): string {
+	const resolved = resolveInside(root, relative);
+	if (resolved === path.resolve(root)) throw new InvalidMutationError("cannot modify the workspace root");
+	return resolved;
+}
+
+async function assertAbsent(target: string, relative: string): Promise<void> {
+	const existing = await fs.lstat(target).catch(() => null);
+	if (existing) throw new InvalidMutationError(`already exists: ${relative}`);
+}
+
+/**
+ * Create an empty file or a directory, making missing parents. An existing path
+ * is refused rather than truncated, so collision naming stays a client decision.
+ */
+export async function create(root: string, relative: string, kind: "file" | "dir"): Promise<void> {
+	const target = resolveMutable(root, relative);
+	await assertAbsent(target, relative);
+	await fs.mkdir(path.dirname(target), { recursive: true });
+	if (kind === "dir") await fs.mkdir(target);
+	// `wx` keeps the existence check honest across the await above.
+	else await fs.writeFile(target, "", { encoding: "utf8", flag: "wx" });
+	invalidateFsScanCache(target);
+}
+
+/** Move or rename inside the workspace. `to` is never overwritten. */
+export async function rename(root: string, from: string, to: string): Promise<void> {
+	const source = resolveMutable(root, from);
+	const target = resolveMutable(root, to);
+	if (source === target) return;
+	if (target.startsWith(`${source}${path.sep}`)) {
+		throw new InvalidMutationError(`cannot move ${from} into itself`);
+	}
+	await assertAbsent(target, to);
+	await fs.mkdir(path.dirname(target), { recursive: true });
+	await fs.rename(source, target);
+	invalidateFsScanCache(source);
+	invalidateFsScanCache(target);
+}
+
+/** Recursively copy inside the workspace. `to` is never overwritten. */
+export async function copy(root: string, from: string, to: string): Promise<void> {
+	const source = resolveMutable(root, from);
+	const target = resolveMutable(root, to);
+	if (source === target || target.startsWith(`${source}${path.sep}`)) {
+		throw new InvalidMutationError(`cannot copy ${from} into itself`);
+	}
+	await assertAbsent(target, to);
+	await fs.mkdir(path.dirname(target), { recursive: true });
+	await fs.cp(source, target, { recursive: true, errorOnExist: true, force: false });
+	invalidateFsScanCache(target);
+}
+
+/** Permanently delete a file or directory (recursive). */
+export async function remove(root: string, relative: string): Promise<void> {
+	const target = resolveMutable(root, relative);
+	const existing = await fs.lstat(target).catch(() => null);
+	if (!existing) {
+		const error = new Error(`no such file: ${relative}`);
+		Object.assign(error, { code: "ENOENT" });
+		throw error;
+	}
+	await fs.rm(target, { recursive: true, force: true });
+	invalidateFsScanCache(target);
 }
 
 /**

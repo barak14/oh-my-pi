@@ -24,6 +24,7 @@ type WorkspaceSocket = ServerWebSocket<WsData>;
 
 const HELLO_FEATURES = [
 	WORKSPACE_FEATURES.fs,
+	WORKSPACE_FEATURES.fsMutate,
 	WORKSPACE_FEATURES.git,
 	WORKSPACE_FEATURES.search,
 	WORKSPACE_FEATURES.gitGraph,
@@ -138,6 +139,22 @@ const requestHandlers: { [K in WorkspaceRequestType]: RequestHandler<K> } = {
 	"workspace.fs.write.request": (_ws, f) => fsService.write(f.root, f.path, f.content, f.ifMtime),
 	"workspace.fs.read_media.request": (_ws, f) => fsService.readMedia(f.root, f.path),
 	"workspace.fs.fuzzy.request": async (_ws, f) => ({ matches: await fsService.fuzzy(f.root, f.query, f.limit) }),
+	"workspace.fs.create.request": async (_ws, f) => {
+		await fsService.create(f.root, f.path, f.kind);
+		return {};
+	},
+	"workspace.fs.rename.request": async (_ws, f) => {
+		await fsService.rename(f.root, f.from, f.to);
+		return {};
+	},
+	"workspace.fs.copy.request": async (_ws, f) => {
+		await fsService.copy(f.root, f.from, f.to);
+		return {};
+	},
+	"workspace.fs.delete.request": async (_ws, f) => {
+		await fsService.remove(f.root, f.path);
+		return {};
+	},
 	"workspace.fs.watch.subscribe.request": (ws, f) => {
 		const socketSubscriptions = subscriptions.get(ws);
 		if (!socketSubscriptions) throw new Error("workspace socket is not open");
