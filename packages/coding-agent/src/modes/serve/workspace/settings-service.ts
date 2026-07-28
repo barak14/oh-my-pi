@@ -1,4 +1,4 @@
-import type { SettingDescriptor, SettingOption, SettingsModel } from "@omp-desktop/protocol";
+import type { RecordValueHint, SettingDescriptor, SettingOption, SettingsModel } from "@omp-desktop/protocol";
 import { Settings, settings, validateProviderMaxInFlightRequests } from "../../../config/settings";
 import {
 	getDefault,
@@ -6,8 +6,8 @@ import {
 	getPathsForTab,
 	getType,
 	getUi,
-	SETTINGS_SCHEMA,
 	SETTING_TABS,
+	SETTINGS_SCHEMA,
 	type SettingPath,
 	type SettingTab,
 	type SubmenuOption,
@@ -22,6 +22,41 @@ function mapOptions(options: ReadonlyArray<SubmenuOption>): SettingOption[] {
 		...(option.description === undefined ? {} : { description: option.description }),
 	}));
 }
+
+/**
+ * Entry-shape hints for `record` settings, so the desktop client can render a
+ * key/value editor instead of a raw JSON textarea. Records without a hint fall
+ * back to JSON editing client-side.
+ */
+const RECORD_HINTS: Partial<Record<SettingPath, RecordValueHint>> = {
+	"providers.maxInFlightRequests": {
+		kind: "number",
+		options: null,
+		keyHint: "provider id",
+		valueHint: "max requests",
+	},
+	"auth.accountScope": {
+		kind: "string",
+		options: null,
+		keyHint: "provider id",
+		valueHint: "account email or id",
+	},
+	"retry.fallbackChains": {
+		kind: "list",
+		options: null,
+		keyHint: "role, model, or provider/*",
+		valueHint: "fallback selectors, comma-separated",
+	},
+	"tools.approval": {
+		kind: "string",
+		options: [
+			{ value: "allow", label: "Allow", description: "Auto-approve this tool" },
+			{ value: "prompt", label: "Prompt", description: "Require confirmation" },
+			{ value: "deny", label: "Deny", description: "Block this tool" },
+		],
+		keyHint: "tool name",
+	},
+};
 
 function conditionVisible(name?: string): boolean {
 	switch (name) {
@@ -120,6 +155,7 @@ function descriptorFor(path: SettingPath): SettingDescriptor | null {
 		type,
 		control,
 		options,
+		recordValue: type === "record" ? RECORD_HINTS[path] : undefined,
 		runtimeOptions,
 		default: getDefault(path),
 		value: settings.get(path),
@@ -174,7 +210,9 @@ export async function set(path: string, value: unknown): Promise<SettingsModel> 
 		case "enum": {
 			const validValues = getEnumValues(settingPath);
 			if (typeof value !== "string" || !validValues?.includes(value)) {
-				throw new Error(`Invalid value for ${path}: expected one of ${validValues?.join(", ") ?? "the declared values"}`);
+				throw new Error(
+					`Invalid value for ${path}: expected one of ${validValues?.join(", ") ?? "the declared values"}`,
+				);
 			}
 			break;
 		}
