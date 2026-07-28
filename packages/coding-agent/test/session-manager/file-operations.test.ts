@@ -6,9 +6,11 @@ import type { FileEntry, SessionHeader } from "@oh-my-pi/pi-coding-agent/session
 import { findMostRecentSession, resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { getTerminalId } from "@oh-my-pi/pi-tui";
 import {
 	getConfigRootDir,
 	getSessionsDir,
+	getTerminalSessionsDir,
 	removeSyncWithRetries,
 	resolveEquivalentPath,
 	Snowflake,
@@ -293,6 +295,10 @@ describe("SessionManager legacy session migration persistence", () => {
 		// terminal id (WT_SESSION/TMUX_PANE) points continueRecent at stale
 		// breadcrumb state from earlier tests in this file.
 		process.env.TMUX_PANE = "%legacy-migration-test";
+		// Isolate the agent dir: SessionManager.create/open/newSession stamp the
+		// per-terminal breadcrumb under getTerminalSessionsDir(), which lives in
+		// the real agent dir when a terminal identity exists (TTY or
+		// KITTY_WINDOW_ID/TMUX_PANE env). Tests must never touch that state.
 		testAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-session-manager-legacy-agent-"));
 		setAgentDir(testAgentDir);
 		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-session-manager-legacy-"));
@@ -441,6 +447,13 @@ describe("SessionManager legacy session migration persistence", () => {
 		session.appendMessage(makeAssistantMessage());
 		await session.flush();
 		expect(fs.existsSync(freshSessionFile!)).toBe(true);
+
+		// newSession() stamps a fresh `/new` breadcrumb for this terminal when a
+		// terminal identity exists; continueRecent honors that boundary (pinned
+		// by new-session-boundary.test.ts). This test pins the no-breadcrumb
+		// contract — resume the newest non-empty session — so drop the crumb.
+		const terminalId = getTerminalId();
+		if (terminalId) removeSyncWithRetries(path.join(getTerminalSessionsDir(), terminalId));
 
 		const resumed = await SessionManager.continueRecent(tempDir, tempDir);
 		try {

@@ -13,6 +13,9 @@ saveTextLockfile = true
 ".lark" = "text"
 
 [test]
+# Root-level `bun test` walks every package, so isolate the agent dir here too
+# (see packages/coding-agent/bunfig.toml — bunfig is cwd-local, not inherited).
+preload = ["./packages/coding-agent/test/helpers/preload-agent-dir.ts"]
 # bun test does NOT honor .gitignore; prune robomp's repo clones and
 # scratch dirs so a root-level `bun test` doesn't walk into them.
 #

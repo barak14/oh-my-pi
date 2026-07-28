@@ -1,0 +1,7 @@
+# Bun does NOT search upward for bunfig.toml: a `bun test` run with this package
+# as cwd (how `bun run test:ts` / ci-test-ts.ts invokes it) never sees the root
+# bunfig, so the preload has to be declared here too. Keep this file limited to
+# `[test]` — install/loader settings stay in the root bunfig, which governs the
+# root-level `bun install` this workspace actually uses.
+[test]
+preload = ["./test/helpers/preload-agent-dir.ts"]
