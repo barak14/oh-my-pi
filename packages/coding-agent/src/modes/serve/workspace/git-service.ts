@@ -317,7 +317,7 @@ export async function log(cwd: string, options: GitLogOptions): Promise<GitLogCo
 		"--topo-order",
 		"--no-color",
 		"-z",
-		"--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s",
+		"--format=%H%x1f%P%x1f%an%x1f%ae%x1f%ct%x1f%s",
 		`--max-count=${options.maxCount}`,
 	];
 	if (options.skip) args.push(`--skip=${options.skip}`);
@@ -328,13 +328,12 @@ export async function log(cwd: string, options: GitLogOptions): Promise<GitLogCo
 	const stashBases = options.includeStashes ? await stashBaseRevs(cwd) : [];
 	if (options.refs !== undefined) {
 		args.push(...options.refs);
-	} else if (options.includeRemotes) {
-		// Naming HEAD explicitly preserves the no-filter traversal while adding
-		// remote tips; a revision option otherwise replaces Git's implicit HEAD.
-		args.push("HEAD", "--remotes");
-	} else if (stashBases.length > 0) {
-		// Explicit stash tips would otherwise drop Git's implicit HEAD.
-		args.push("HEAD");
+	} else {
+		// "Show All": traverse every local branch and tag, not just HEAD, so
+		// branches unreachable from HEAD still appear. HEAD is named explicitly
+		// because it may be detached (no branch tip covers it).
+		args.push("HEAD", "--branches", "--tags");
+		if (options.includeRemotes) args.push("--remotes");
 	}
 	args.push(...stashBases);
 	return parseLogRecords(await git(cwd, args));
@@ -394,7 +393,7 @@ export async function fileLog(cwd: string, relPath: string, options: GitFileLogO
 		"log",
 		"--no-color",
 		"-z",
-		"--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s",
+		"--format=%H%x1f%P%x1f%an%x1f%ae%x1f%ct%x1f%s",
 		"--name-only",
 		`--max-count=${options.maxCount}`,
 	];
