@@ -9,6 +9,7 @@ import {
 	getOrCreateClient,
 	pullDocumentDiagnostics,
 	shutdownClient,
+	syncContent,
 	waitForProjectLoaded,
 } from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
@@ -118,6 +119,10 @@ interface FakeServerLogEntry {
 		solution?: string;
 		projects?: string[];
 		previousResultId?: string;
+		contentChanges?: {
+			range?: { start: { line: number; character: number }; end: { line: number; character: number } };
+			text: string;
+		}[];
 	};
 }
 
@@ -391,5 +396,34 @@ describe("crash diagnostics and backoff", () => {
 		}
 		expect(backoffErr).toBeInstanceOf(Error);
 		expect((backoffErr as Error).message).toMatch(/crash-looping/);
+	});
+});
+
+describe("document sync kind", () => {
+	/** Two lines, no trailing newline: end position is line 1, character 10. */
+	const FIRST = "class A {}\nclass B {}";
+	const SECOND = "class A {}\nclass C {}\n";
+
+	async function syncTwice(caps: Record<string, unknown>): Promise<FakeServerLogEntry | undefined> {
+		const client = await getOrCreateClient(serverConfig(caps, "silent"), cwd);
+		const file = path.join(cwd, "Widget.cs");
+		await syncContent(client, file, FIRST);
+		await syncContent(client, file, SECOND);
+		const entries = await waitForLogMethod("textDocument/didChange");
+		return entries.find(entry => entry.method === "textDocument/didChange");
+	}
+
+	it("sends a full-range edit to incremental-only servers", async () => {
+		// Roslyn LS advertises change=2 and dereferences `range` unconditionally:
+		// a rangeless entry kills the process with a NullReferenceException.
+		const change = await syncTwice({ textDocumentSync: { openClose: true, change: 2 } });
+		expect(change?.params?.contentChanges).toEqual([
+			{ range: { start: { line: 0, character: 0 }, end: { line: 1, character: 10 } }, text: SECOND },
+		]);
+	});
+
+	it("sends a rangeless replacement to full-sync servers", async () => {
+		const change = await syncTwice({ textDocumentSync: 1 });
+		expect(change?.params?.contentChanges).toEqual([{ text: SECOND }]);
 	});
 });

@@ -16,8 +16,11 @@ import type {
 	LspJsonRpcResponse,
 	LspTransport,
 	LspWriteSink,
+	Position,
 	PublishDiagnosticsParams,
 	ServerConfig,
+	TextDocumentContentChangeEvent,
+	TextDocumentSyncKind,
 	WorkspaceEdit,
 } from "./types";
 import { detectLanguageId, EquivalentUriMap, fileToUri, uriToFile } from "./utils";
@@ -1404,6 +1407,55 @@ export async function pullWorkspaceDiagnostics(
 	}
 }
 
+/** LSP `TextDocumentSyncKind.Incremental`. */
+const SYNC_KIND_INCREMENTAL = 2;
+
+/**
+ * The server's document-sync mode, read from the `textDocumentSync` capability
+ * (number shorthand or options object). Falls back to full-document sync, which
+ * is what servers that omit the capability have always been sent.
+ */
+function documentSyncKind(client: LspClient): TextDocumentSyncKind {
+	const sync = client.serverCapabilities?.textDocumentSync;
+	if (typeof sync === "number") return sync;
+	return sync?.change ?? 1;
+}
+
+/** End position of `text` in UTF-16 units — the range end covering all of it. */
+function documentEnd(text: string): Position {
+	let line = 0;
+	let lineStart = 0;
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code === 13 /* CR */) {
+			if (text.charCodeAt(i + 1) === 10) i++;
+		} else if (code !== 10 /* LF */) {
+			continue;
+		}
+		line++;
+		lineStart = i + 1;
+	}
+	return { line, character: text.length - lineStart };
+}
+
+/**
+ * `contentChanges` payload replacing an open document's whole text.
+ *
+ * Servers advertising incremental sync may dereference `range` unconditionally
+ * — Roslyn LS throws an unhandled `NullReferenceException` and takes the whole
+ * process down on a rangeless entry — so the replacement is expressed as one
+ * edit spanning the text the server currently holds. Full-sync servers keep
+ * getting the plain `{ text }` form.
+ */
+function wholeDocumentChange(
+	client: LspClient,
+	previousEnd: Position | undefined,
+	content: string,
+): TextDocumentContentChangeEvent[] {
+	if (previousEnd === undefined || documentSyncKind(client) !== SYNC_KIND_INCREMENTAL) return [{ text: content }];
+	return [{ range: { start: { line: 0, character: 0 }, end: previousEnd }, text: content }];
+}
+
 /**
  * Ensure a file is opened in the LSP client.
  * Sends didOpen notification if the file is not already tracked.
@@ -1458,7 +1510,12 @@ export async function ensureFileOpen(client: LspClient, filePath: string, signal
 			signal,
 		);
 
-		client.openFiles.set(uri, { version: 1, languageId, contentHash: Bun.hash.wyhash(content) });
+		client.openFiles.set(uri, {
+			version: 1,
+			languageId,
+			contentHash: Bun.hash.wyhash(content),
+			end: documentEnd(content),
+		});
 		client.lastActivity = Date.now();
 	})();
 
@@ -1565,20 +1622,22 @@ export async function syncContent(
 				},
 				signal,
 			);
-			client.openFiles.set(uri, { version: 1, languageId, contentHash });
+			client.openFiles.set(uri, { version: 1, languageId, contentHash, end: documentEnd(content) });
 			client.lastActivity = Date.now();
 			return;
 		}
 
 		const version = ++info.version;
+		const contentChanges = wholeDocumentChange(client, info.end, content);
 		info.contentHash = contentHash;
+		info.end = documentEnd(content);
 		throwIfAborted(signal);
 		await sendNotification(
 			client,
 			"textDocument/didChange",
 			{
 				textDocument: { uri, version },
-				contentChanges: [{ text: content }],
+				contentChanges,
 			},
 			signal,
 		);
@@ -1707,7 +1766,9 @@ export async function refreshFile(client: LspClient, filePath: string, signal?: 
 			throw err;
 		}
 		const version = ++info.version;
+		const contentChanges = wholeDocumentChange(client, info.end, content);
 		info.contentHash = Bun.hash.wyhash(content);
+		info.end = documentEnd(content);
 		throwIfAborted(signal);
 
 		await sendNotification(
@@ -1715,7 +1776,7 @@ export async function refreshFile(client: LspClient, filePath: string, signal?: 
 			"textDocument/didChange",
 			{
 				textDocument: { uri, version },
-				contentChanges: [{ text: content }],
+				contentChanges,
 			},
 			signal,
 		);

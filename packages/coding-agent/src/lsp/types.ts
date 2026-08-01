@@ -139,6 +139,18 @@ export interface Range {
 	end: Position;
 }
 
+/** `TextDocumentSyncKind`: 0 none, 1 full document, 2 incremental. */
+export type TextDocumentSyncKind = 0 | 1 | 2;
+
+/**
+ * One entry of a `textDocument/didChange` payload. `range` is omitted only for
+ * servers advertising full-document sync; incremental servers require it.
+ */
+export interface TextDocumentContentChangeEvent {
+	range?: Range;
+	text: string;
+}
+
 export interface Location {
 	uri: string;
 	range: Range;
@@ -617,6 +629,12 @@ export interface OpenFile {
 	 * clearing `client.diagnostics` would permanently drop the last snapshot.
 	 */
 	contentHash?: bigint;
+	/**
+	 * End position of the text last sent to the server, in UTF-16 units. Used to
+	 * express a whole-document replacement as a ranged edit for servers that
+	 * only accept incremental `textDocument/didChange` events.
+	 */
+	end?: Position;
 }
 
 export interface PendingRequest {
@@ -636,6 +654,8 @@ export interface LspServerCapabilities {
 	callHierarchyProvider?: boolean | Record<string, unknown>;
 	typeHierarchyProvider?: boolean | Record<string, unknown>;
 	diagnosticProvider?: boolean | { workspaceDiagnostics?: boolean; interFileDependencies?: boolean };
+	/** Number shorthand (`TextDocumentSyncKind`) or the options object form. */
+	textDocumentSync?: TextDocumentSyncKind | { openClose?: boolean; change?: TextDocumentSyncKind };
 	[key: string]: unknown;
 }
 
