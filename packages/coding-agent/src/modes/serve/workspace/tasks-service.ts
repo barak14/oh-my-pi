@@ -300,16 +300,24 @@ export async function list(
 		...(await detectMake(root, errors)),
 		...(await detectJust(root, errors)),
 	];
+	// One project layer: the omp-native `.omp/tasks.json` owns the project's
+	// tasks once it exists; until then `.vscode/tasks.json` is read as a
+	// compat/seed layer (the client offers to import it into `.omp`).
+	const projectPath = resolveInside(root, ".omp/tasks.json");
+	const hasProjectFile = await fileExists(projectPath);
+	const project: TaskDef[] = [];
+	if (hasProjectFile) await appendTasksFromFile(projectPath, "project", project, errors);
 	const workspace: TaskDef[] = [];
-	await appendTasksFromFile(resolveInside(root, ".vscode/tasks.json"), "workspace", workspace, errors);
+	if (!hasProjectFile)
+		await appendTasksFromFile(resolveInside(root, ".vscode/tasks.json"), "workspace", workspace, errors);
 	const user: TaskDef[] = [];
 	await appendTasksFromFile(path.join(agentDir, "tasks.json"), "user", user, errors);
 
-	// Merge with the omp-native (user) file as the override layer: a Map keyed by
+	// Merge with the user file as the final override layer: a Map keyed by
 	// label keeps each task at its first-seen (display) position while later
-	// layers overwrite the definition, so a user or workspace task shadows an
+	// layers overwrite the definition, so a project or user task shadows an
 	// auto-detected one that shares its label.
 	const byLabel = new Map<string, TaskDef>();
-	for (const task of [...auto, ...workspace, ...user]) byLabel.set(task.label, task);
+	for (const task of [...auto, ...workspace, ...project, ...user]) byLabel.set(task.label, task);
 	return { tasks: [...byLabel.values()], errors };
 }

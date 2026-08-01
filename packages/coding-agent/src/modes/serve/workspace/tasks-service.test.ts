@@ -132,6 +132,43 @@ describe("list", () => {
 		});
 	});
 
+	it("reads .omp/tasks.json as the project layer and then ignores .vscode/tasks.json", async () => {
+		await fs.writeFile(path.join(root, "package.json"), JSON.stringify({ scripts: { build: "tsc" } }));
+		await fs.mkdir(path.join(root, ".vscode"), { recursive: true });
+		await fs.writeFile(
+			path.join(root, ".vscode", "tasks.json"),
+			JSON.stringify({ tasks: [{ label: "vscode only", type: "shell", command: "echo vscode" }] }),
+		);
+		await fs.mkdir(path.join(root, ".omp"), { recursive: true });
+		await fs.writeFile(
+			path.join(root, ".omp", "tasks.json"),
+			JSON.stringify({
+				tasks: [
+					{ label: "deploy", type: "shell", command: "echo deploy" },
+					{ label: "npm: build", type: "shell", command: "make release" },
+				],
+			}),
+		);
+		const { tasks, errors } = await list(root, agentDir);
+		expect(errors).toEqual([]);
+		expect(tasks.map(task => task.label)).toEqual(["npm: build", "deploy"]);
+		// The project definition overrides the auto-detected one by label…
+		expect(tasks[0]).toEqual({ label: "npm: build", type: "shell", command: "make release", source: "project" });
+		expect(tasks[1]?.source).toBe("project");
+		// …and the vscode file contributes nothing once .omp/tasks.json exists.
+		expect(tasks.some(task => task.label === "vscode only")).toBe(false);
+	});
+
+	it("keeps reading .vscode/tasks.json while no .omp/tasks.json exists", async () => {
+		await fs.mkdir(path.join(root, ".vscode"), { recursive: true });
+		await fs.writeFile(
+			path.join(root, ".vscode", "tasks.json"),
+			JSON.stringify({ tasks: [{ label: "vscode only", type: "shell", command: "echo vscode" }] }),
+		);
+		const { tasks } = await list(root, agentDir);
+		expect(tasks).toEqual([{ label: "vscode only", type: "shell", command: "echo vscode", source: "workspace" }]);
+	});
+
 	it("reports a malformed package.json as a non-fatal error", async () => {
 		await fs.writeFile(path.join(root, "package.json"), "{ not json");
 		const { tasks, errors } = await list(root, agentDir);
