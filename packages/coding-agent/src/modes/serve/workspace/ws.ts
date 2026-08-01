@@ -29,6 +29,7 @@ const HELLO_FEATURES = [
 	WORKSPACE_FEATURES.search,
 	WORKSPACE_FEATURES.gitGraph,
 	WORKSPACE_FEATURES.gitStaging,
+	WORKSPACE_FEATURES.gitApplyPatch,
 	WORKSPACE_FEATURES.gitFileLog,
 	WORKSPACE_FEATURES.gitBlame,
 	WORKSPACE_FEATURES.meta,
@@ -37,6 +38,7 @@ const HELLO_FEATURES = [
 	WORKSPACE_FEATURES.tasks,
 	WORKSPACE_FEATURES.lsp,
 	WORKSPACE_FEATURES.settings,
+	WORKSPACE_FEATURES.gitConfig,
 ];
 
 const sockets = new Set<WorkspaceSocket>();
@@ -180,6 +182,10 @@ const requestHandlers: { [K in WorkspaceRequestType]: RequestHandler<K> } = {
 	"workspace.git.unstage.request": async (_ws, f) => {
 		for (const relPath of f.paths) assertRelativePathInside(f.root, relPath);
 		await gitService.unstage(f.root, f.paths);
+		return {};
+	},
+	"workspace.git.apply_patch.request": async (_ws, f) => {
+		await gitService.applyPatch(f.root, f.patch, { reverse: f.reverse });
 		return {};
 	},
 	"workspace.git.commit.request": (_ws, f) => gitService.commit(f.root, f.message, { all: f.all, amend: f.amend }),
@@ -340,6 +346,28 @@ const requestHandlers: { [K in WorkspaceRequestType]: RequestHandler<K> } = {
 	},
 	"workspace.git.archive.request": async (_ws, f) => {
 		await gitService.archiveCommit(f.root, f.treeish, f.output, f.format);
+		return {};
+	},
+	"workspace.git.config.get.request": (_ws, f) => gitService.configUser(f.root),
+	"workspace.git.config.set_user.request": async (_ws, f) => {
+		await gitService.configSetUser(f.root, { name: f.name, email: f.email });
+		return {};
+	},
+	"workspace.git.remote.list.request": async (_ws, f) => ({ remotes: await gitService.remoteList(f.root) }),
+	"workspace.git.remote.add.request": async (_ws, f) => {
+		await gitService.remoteAdd(f.root, f.name, f.url);
+		return {};
+	},
+	"workspace.git.remote.remove.request": async (_ws, f) => {
+		await gitService.remoteRemove(f.root, f.name);
+		return {};
+	},
+	"workspace.git.remote.set_url.request": async (_ws, f) => {
+		await gitService.remoteSetUrl(f.root, f.name, f.url, f.push);
+		return {};
+	},
+	"workspace.git.remote.prune.request": async (_ws, f) => {
+		await gitService.remotePrune(f.root, f.name);
 		return {};
 	},
 	"workspace.meta.list.request": async (_ws, f) => ({ entries: await getMetaStore().list(f.root) }),

@@ -20,7 +20,7 @@ const MAX_GIT_BUFFER = 128 * 1024 * 1024;
 /** Network git operations may legitimately take several minutes. */
 const NETWORK_TIMEOUT_MS = 5 * 60 * 1000;
 
-export type GitDiffMode = "worktree" | "staged" | "branch";
+export type GitDiffMode = "worktree" | "staged" | "branch" | "unstaged";
 
 class InvalidGitRequestError extends Error {
 	readonly code = "invalid_request";
@@ -178,6 +178,29 @@ export async function unstage(cwd: string, paths: string[]): Promise<void> {
 	}
 }
 
+/**
+ * Apply a client-built unified diff to the index only (`git apply --cached`) —
+ * hunk/line-level stage, or unstage with `reverse`. The working tree is never
+ * touched. `git apply` itself rejects paths that escape the repository, and
+ * `--cached` writes nothing outside `.git/index`.
+ */
+export async function applyPatch(cwd: string, patch: string, options: { reverse?: boolean } = {}): Promise<void> {
+	if (patch.trim().length === 0) throw new InvalidGitRequestError("patch must not be empty");
+	// The exec helper has no stdin plumbing; hand git the patch as a file.
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-git-patch-"));
+	const file = path.join(dir, "staged.patch");
+	try {
+		// git rejects a patch whose final hunk line lacks a trailing newline.
+		await fs.writeFile(file, patch.endsWith("\n") ? patch : `${patch}\n`, "utf8");
+		const args = ["apply", "--cached", "--whitespace=nowarn"];
+		if (options.reverse) args.push("--reverse");
+		args.push(file);
+		await git(cwd, args);
+	} finally {
+		await fs.rm(dir, { recursive: true, force: true });
+	}
+}
+
 /** Commit the index, optionally staging tracked changes or amending HEAD first. */
 export async function commit(
 	cwd: string,
@@ -196,32 +219,27 @@ export async function commit(
 /**
  * Unified diff text for one scope, optionally scoped to a single path.
  *
- * `ref` is HEAD for `worktree` (uncommitted vs HEAD) and the merge-base for
- * `branch` (working tree vs the default branch's fork point).
+ * `staged` is index vs HEAD, `unstaged` is worktree vs index (plain
+ * `git diff`), otherwise the base ref is HEAD for `worktree` (uncommitted vs
+ * HEAD) or the merge-base for `branch` (working tree vs the default branch's
+ * fork point).
  */
 export async function diff(cwd: string, mode: GitDiffMode, filePath?: string): Promise<string> {
-	if (mode === "staged") {
-		const args = ["diff", "--no-ext-diff", "--cached"];
-		if (filePath) args.push("--", filePath);
-		return git(cwd, args);
-	}
-	const ref = mode === "branch" ? await mergeBase(cwd) : "HEAD";
 	// `--no-ext-diff` ignores any user-configured external difftool, which could
 	// otherwise rewrite or hang the machine-read output.
-	const args = ["diff", "--no-ext-diff", ref];
+	const args = ["diff", "--no-ext-diff"];
+	if (mode === "staged") args.push("--cached");
+	else if (mode !== "unstaged") args.push(mode === "branch" ? await mergeBase(cwd) : "HEAD");
 	if (filePath) args.push("--", filePath);
 	return git(cwd, args);
 }
 
 /** Per-file add/delete counts for one scope (`git diff --numstat`). */
 export async function diffStat(cwd: string, mode: GitDiffMode): Promise<DiffFile[]> {
-	if (mode === "staged") {
-		const out = await git(cwd, ["diff", "--no-ext-diff", "--no-renames", "--numstat", "-z", "--cached"]);
-		return parseNumStat(out);
-	}
-	const ref = mode === "branch" ? await mergeBase(cwd) : "HEAD";
-	const out = await git(cwd, ["diff", "--no-ext-diff", "--no-renames", "--numstat", "-z", ref]);
-	return parseNumStat(out);
+	const args = ["diff", "--no-ext-diff", "--no-renames", "--numstat", "-z"];
+	if (mode === "staged") args.push("--cached");
+	else if (mode !== "unstaged") args.push(mode === "branch" ? await mergeBase(cwd) : "HEAD");
+	return parseNumStat(await git(cwd, args));
 }
 
 /** Both sides of a file's diff for the Monaco diff view. */
@@ -736,10 +754,11 @@ export async function aheadBehind(cwd: string): Promise<{ ahead: number; behind:
 }
 
 /**
- * Fetch both sides of a file's diff: HEAD versus the index for `staged`;
- * otherwise the base revision (HEAD for `worktree`, the merge-base for
- * `branch`) versus the current working tree. Missing sides come back empty
- * (new file → no original; deleted file → no modified).
+ * Fetch both sides of a file's diff: HEAD versus the index for `staged`, the
+ * index versus the working tree for `unstaged`; otherwise the base revision
+ * (HEAD for `worktree`, the merge-base for `branch`) versus the working tree.
+ * Missing sides come back empty (new file → no original; deleted file → no
+ * modified).
  */
 export async function fileVersions(cwd: string, mode: GitDiffMode, relPath: string): Promise<FileVersions> {
 	if (mode === "staged") {
@@ -763,10 +782,11 @@ export async function fileVersions(cwd: string, mode: GitDiffMode, relPath: stri
 		]);
 		return { original, modified };
 	}
-	const ref = mode === "branch" ? await mergeBase(cwd) : "HEAD";
+	// The original side: the index for `unstaged`, a revision otherwise.
+	const originalSpec = mode === "unstaged" ? `:${relPath}` : `${mode === "branch" ? await mergeBase(cwd) : "HEAD"}:${relPath}`;
 	const mime = imageMimeForPath(relPath);
 	if (mime) {
-		const originalBytes = await gitBuffer(cwd, ["show", `${ref}:${relPath}`]);
+		const originalBytes = await gitBuffer(cwd, ["show", originalSpec]);
 		let modifiedBytes: Buffer | null = null;
 		try {
 			modifiedBytes = await fs.readFile(path.join(cwd, relPath));
@@ -781,7 +801,7 @@ export async function fileVersions(cwd: string, mode: GitDiffMode, relPath: stri
 			image: { original: toUrl(originalBytes), modified: toUrl(modifiedBytes), mime },
 		};
 	}
-	const original = await tryGit(cwd, ["show", `${ref}:${relPath}`]);
+	const original = await tryGit(cwd, ["show", originalSpec]);
 	let modified = "";
 	try {
 		modified = await fs.readFile(path.join(cwd, relPath), "utf8");
@@ -1060,4 +1080,108 @@ export async function dropCommits(cwd: string, commits: string[]): Promise<void>
 		},
 		scriptDir,
 	);
+}
+
+/** Which config file a value was read from; `null` when unset in both scopes. */
+export type GitConfigScope = "local" | "global";
+
+/** The effective commit identity: local config falling back to global, per key. */
+export interface GitConfigUser {
+	userName: string | null;
+	userEmail: string | null;
+	nameScope: GitConfigScope | null;
+	emailScope: GitConfigScope | null;
+}
+
+/** Read one config key, preferring the repository-local scope over the global one. */
+async function configEntry(cwd: string, key: string): Promise<{ value: string | null; scope: GitConfigScope | null }> {
+	const local = (await tryGit(cwd, ["config", "--local", "--get", key])).trim();
+	if (local) return { value: local, scope: "local" };
+	const global = (await tryGit(cwd, ["config", "--global", "--get", key])).trim();
+	if (global) return { value: global, scope: "global" };
+	return { value: null, scope: null };
+}
+
+/** `user.name`/`user.email` as commits would record them, with the scope each came from. */
+export async function configUser(cwd: string): Promise<GitConfigUser> {
+	const [name, email] = await Promise.all([configEntry(cwd, "user.name"), configEntry(cwd, "user.email")]);
+	return { userName: name.value, userEmail: email.value, nameScope: name.scope, emailScope: email.scope };
+}
+
+/** Write `user.name`/`user.email` into the repository-local config. */
+export async function configSetUser(cwd: string, options: { name?: string; email?: string }): Promise<void> {
+	if (options.name === undefined && options.email === undefined)
+		throw new InvalidGitRequestError("nothing to set: provide name and/or email");
+	if (options.name !== undefined) {
+		if (options.name.trim().length === 0) throw new InvalidGitRequestError("user.name must not be empty");
+		await git(cwd, ["config", "--local", "user.name", options.name]);
+	}
+	if (options.email !== undefined) {
+		if (options.email.trim().length === 0) throw new InvalidGitRequestError("user.email must not be empty");
+		await git(cwd, ["config", "--local", "user.email", options.email]);
+	}
+}
+
+/** One configured remote and its fetch/push URLs (null when a side is unset). */
+export interface GitRemote {
+	name: string;
+	fetchUrl: string | null;
+	pushUrl: string | null;
+}
+
+/** Git's own constraint is looser, but every sane remote name fits this shape. */
+const REMOTE_NAME_PATTERN = /^[A-Za-z0-9._-]+$/;
+
+function assertRemoteName(name: string): void {
+	if (!REMOTE_NAME_PATTERN.test(name)) throw new InvalidGitRequestError(`invalid remote name: ${JSON.stringify(name)}`);
+}
+
+function assertRemoteUrl(url: string): void {
+	if (url.trim().length === 0) throw new InvalidGitRequestError("remote url must not be empty");
+}
+
+/** Parse `git remote -v` into one entry per remote (empty when none / not a repo). */
+export async function remoteList(cwd: string): Promise<GitRemote[]> {
+	const raw = await tryGit(cwd, ["remote", "-v"]);
+	const remotes = new Map<string, GitRemote>();
+	for (const line of raw.split("\n")) {
+		// `name<TAB>url (fetch|push)`; the greedy URL group tolerates spaces in URLs.
+		const match = /^(\S+)\t(.*) \((fetch|push)\)$/.exec(line);
+		if (!match) continue;
+		const [, name, url, kind] = match;
+		let remote = remotes.get(name);
+		if (!remote) {
+			remote = { name, fetchUrl: null, pushUrl: null };
+			remotes.set(name, remote);
+		}
+		if (kind === "fetch") remote.fetchUrl = url;
+		else remote.pushUrl = url;
+	}
+	return [...remotes.values()];
+}
+
+/** Register a new remote; git itself rejects duplicates. */
+export async function remoteAdd(cwd: string, name: string, url: string): Promise<void> {
+	assertRemoteName(name);
+	assertRemoteUrl(url);
+	await git(cwd, ["remote", "add", name, url]);
+}
+
+/** Remove a remote and its remote-tracking refs. */
+export async function remoteRemove(cwd: string, name: string): Promise<void> {
+	assertRemoteName(name);
+	await git(cwd, ["remote", "remove", name]);
+}
+
+/** Rewrite a remote's fetch URL, or its push URL when `push` is set. */
+export async function remoteSetUrl(cwd: string, name: string, url: string, push?: boolean): Promise<void> {
+	assertRemoteName(name);
+	assertRemoteUrl(url);
+	await git(cwd, push ? ["remote", "set-url", "--push", name, url] : ["remote", "set-url", name, url]);
+}
+
+/** Drop remote-tracking refs deleted on the remote; contacts the network. */
+export async function remotePrune(cwd: string, name: string): Promise<void> {
+	assertRemoteName(name);
+	await git(cwd, ["remote", "prune", name], NETWORK_TIMEOUT_MS);
 }

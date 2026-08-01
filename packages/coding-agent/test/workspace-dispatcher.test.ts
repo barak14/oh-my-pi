@@ -197,6 +197,7 @@ describe("workspace websocket dispatcher", () => {
 				"search",
 				"git_graph",
 				"git_staging",
+				"git_apply_patch",
 				"git_file_log",
 				"git_blame",
 				"meta",
@@ -205,6 +206,7 @@ describe("workspace websocket dispatcher", () => {
 				"tasks",
 				"lsp",
 				"settings",
+				"git_config",
 			]);
 			expect(typeof hello.serverVersion).toBe("string");
 
