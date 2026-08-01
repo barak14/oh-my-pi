@@ -78,8 +78,7 @@
     }
   },
   "overrides": {
-    "@ark/schema": "0.56.2",
-    "lightningcss": "1.32.0"
+    "@ark/schema": "0.56.2"
   },
   "scripts": {
     "setup": "bun scripts/setup.ts",

@@ -74,7 +74,7 @@
     "@opentelemetry/sdk-metrics": "catalog:",
     "@opentelemetry/sdk-trace-base": "catalog:",
     "@opentelemetry/sdk-trace-node": "catalog:",
-    "@parcel/watcher": "2.5.1",
+    "@parcel/watcher": "2.6.0",
     "puppeteer-core": "catalog:",
     "typescript": "catalog:"
   },
