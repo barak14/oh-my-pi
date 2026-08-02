@@ -33,6 +33,17 @@ const clients = new Map<string, LspClient>();
 const clientLocks = new Map<string, Promise<LspClient>>();
 const fileOperationLocks = new Map<string, Promise<void>>();
 
+interface TrackedServerState {
+	name: string;
+	cwd: string;
+	fileTypes: string[];
+	detail: string | null;
+}
+
+/** Starting and failed clients remain queryable without publishing them as usable clients. */
+const startingServers = new Map<string, TrackedServerState>();
+const failedServers = new Map<string, TrackedServerState>();
+
 /** Negative cache of recent init failures so a broken server fails fast instead of re-spawning per call. */
 const INIT_FAILURE_BACKOFF_MS = 3 * 60 * 1000;
 const initFailures = new Map<string, { at: number; message: string }>();
@@ -871,7 +882,9 @@ function clientKey(config: ServerConfig, cwd: string): string {
 
 /** Allow an explicit user reload to retry a matching initialization failure immediately. */
 export function clearInitializationFailure(config: ServerConfig, cwd: string): void {
-	initFailures.delete(clientKey(config, cwd));
+	const key = clientKey(config, cwd);
+	initFailures.delete(key);
+	failedServers.delete(key);
 }
 
 /**
@@ -910,9 +923,17 @@ export async function getOrCreateClient(
 	const recentFailure = initFailures.get(key);
 	if (recentFailure) {
 		if (Date.now() - recentFailure.at < INIT_FAILURE_BACKOFF_MS) {
-			throw new Error(`LSP server ${config.command} failed to initialize recently: ${recentFailure.message}`);
+			const message = `LSP server ${config.command} failed to initialize recently: ${recentFailure.message}`;
+			failedServers.set(key, {
+				name: config.command,
+				cwd,
+				fileTypes: config.fileTypes,
+				detail: message,
+			});
+			throw new Error(message);
 		}
 		initFailures.delete(key);
+		failedServers.delete(key);
 	}
 
 	// Fail fast when a previously-ready server is crash-looping so we stop
@@ -928,14 +949,28 @@ export async function getOrCreateClient(
 			if (inWindow.length !== crashes.length) crashHistory.set(key, inWindow);
 			if (inWindow.length >= CRASH_LOOP_THRESHOLD) {
 				const retrySecs = Math.ceil((CRASH_LOOP_WINDOW_MS - (now - inWindow[0]!)) / 1000);
-				throw new Error(
+				const message =
 					`LSP server ${config.command} is crash-looping (${inWindow.length} crashes in ` +
-						`${Math.round(CRASH_LOOP_WINDOW_MS / 60000)}m); backing off ~${retrySecs}s. ` +
-						`See the last exit's stderr in the omp log.`,
-				);
+					`${Math.round(CRASH_LOOP_WINDOW_MS / 60000)}m); backing off ~${retrySecs}s. ` +
+					`See the last exit's stderr in the omp log.`;
+				failedServers.set(key, {
+					name: config.command,
+					cwd,
+					fileTypes: config.fileTypes,
+					detail: message,
+				});
+				throw new Error(message);
 			}
 		}
 	}
+
+	startingServers.set(key, {
+		name: config.command,
+		cwd,
+		fileTypes: config.fileTypes,
+		detail: null,
+	});
+	failedServers.delete(key);
 
 	// Create new client with lock
 	const clientPromise = (async () => {
@@ -1042,7 +1077,25 @@ export async function getOrCreateClient(
 					const recent = (crashHistory.get(key) ?? []).filter(t => now - t < CRASH_LOOP_WINDOW_MS);
 					recent.push(now);
 					crashHistory.set(key, recent);
+					let detail = rawStderr
+						? `LSP server exited unexpectedly: ${rawStderr}`
+						: `LSP server exited unexpectedly (code ${proc.exitCode}).`;
+					if (recent.length >= CRASH_LOOP_THRESHOLD) {
+						const retrySecs = Math.ceil((CRASH_LOOP_WINDOW_MS - (now - recent[0]!)) / 1000);
+						detail =
+							`LSP server ${client.config.command} is crash-looping (${recent.length} crashes in ` +
+							`${Math.round(CRASH_LOOP_WINDOW_MS / 60000)}m); backing off ~${retrySecs}s. ` +
+							`See the last exit's stderr in the omp log.`;
+					}
+					failedServers.set(key, {
+						name: client.config.command,
+						cwd: client.cwd,
+						fileTypes: client.config.fileTypes,
+						detail,
+					});
 				}
+			} else {
+				failedServers.delete(key);
 			}
 
 			// Reject any pending requests — the server is gone, they will never complete.
@@ -1121,6 +1174,7 @@ export async function getOrCreateClient(
 			// tool call) wait for init instead of using an unacknowledged client.
 			clients.set(key, client);
 			initFailures.delete(key);
+			failedServers.delete(key);
 			return client;
 		} catch (err) {
 			// Clean up on initialization failure
@@ -1135,8 +1189,15 @@ export async function getOrCreateClient(
 			if (!signal?.aborted && !(initTimeoutMs !== undefined && message.includes("timed out"))) {
 				initFailures.set(key, { at: Date.now(), message });
 			}
+			failedServers.set(key, {
+				name: config.command,
+				cwd,
+				fileTypes: config.fileTypes,
+				detail: message,
+			});
 			throw err;
 		} finally {
+			startingServers.delete(key);
 			clientLocks.delete(key);
 		}
 	})();
@@ -1826,6 +1887,7 @@ async function waitForExit(client: LspClient, timeoutMs: number): Promise<boolea
  */
 export async function shutdownClientInstance(client: LspClient): Promise<boolean> {
 	if (clients.get(client.name) === client) clients.delete(client.name);
+	failedServers.delete(client.name);
 
 	// Mark before any kill so the exit handler treats this as an intentional
 	// shutdown (no crash-loop count, no scary stderr log).
@@ -2009,6 +2071,8 @@ export async function shutdownAll(): Promise<void> {
 	// shutdown. Failed init promises already cleaned up after themselves.
 	const pendingClients = Array.from(clientLocks.values());
 	clientLocks.clear();
+	startingServers.clear();
+	failedServers.clear();
 	const seen = new Set<LspClient>(clientsToShutdown);
 	await Promise.allSettled([
 		...clientsToShutdown.map(client => shutdownClientInstance(client)),
@@ -2022,23 +2086,42 @@ export async function shutdownAll(): Promise<void> {
 	]);
 }
 
-/** Status of an LSP server */
+/** Status of an LSP server. */
 export interface LspServerStatus {
 	name: string;
 	status: "connecting" | "ready" | "error";
 	fileTypes: string[];
+	cwd: string;
+	detail: string | null;
 	error?: string;
 }
 
 /**
- * Get status of all active LSP clients.
+ * Get live and starting LSP clients.
  */
 export function getActiveClients(): LspServerStatus[] {
-	return Array.from(clients.values()).map(client => ({
-		name: client.config.command,
-		status: client.status,
-		fileTypes: client.config.fileTypes,
-	}));
+	const statuses: LspServerStatus[] = [];
+	for (const [key, client] of clients) {
+		statuses.push({
+			name: client.config.command,
+			status: client.status,
+			fileTypes: client.config.fileTypes,
+			cwd: client.cwd,
+			detail: null,
+		});
+		if (client.status !== "error") failedServers.delete(key);
+	}
+	for (const [key, server] of startingServers) {
+		if (clients.has(key)) continue;
+		statuses.push({ ...server, status: "connecting" });
+	}
+	return statuses;
+}
+
+/** Most recent initialization or crash failure for one configured server. */
+export function getLspClientError(config: ServerConfig, cwd: string): string | null {
+	const failure = failedServers.get(clientKey(config, cwd));
+	return failure?.detail ?? null;
 }
 
 /**

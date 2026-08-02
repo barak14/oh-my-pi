@@ -419,6 +419,7 @@ const requestHandlers: { [K in WorkspaceRequestType]: RequestHandler<K> } = {
 	"workspace.lsp.sync.request": (_ws, f) => lspService.sync(f.root, f.path, f.content),
 	"workspace.lsp.rpc.request": (_ws, f) => lspService.rpc(f.root, f.path, f.method, f.params),
 	"workspace.lsp.diagnostics.request": (_ws, f) => lspService.diagnostics(f.root, f.path),
+	"workspace.lsp.servers.request": (_ws, f) => lspService.servers(f.root),
 	"workspace.settings.get.request": () => settingsService.model(),
 	"workspace.settings.set.request": (_ws, f) => settingsService.set(f.path, f.value),
 	"workspace.search.grep.request": (_ws, f) => searchService.search(f.root, f.query, f.options),

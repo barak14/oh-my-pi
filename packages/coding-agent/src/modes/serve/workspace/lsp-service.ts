@@ -1,12 +1,15 @@
+import type { WorkspaceLspServer } from "@omp-desktop/protocol";
 import {
 	ensureFileOpen,
+	getActiveClients,
+	getLspClientError,
 	getOrCreateClient,
 	pullDocumentDiagnostics,
 	sendRequest,
 	supportsDocumentDiagnostics,
 	syncContent,
 } from "../../../lsp/client";
-import { getServersForFile, loadConfig } from "../../../lsp/config";
+import { detectLspServers, getServersForFile, loadConfig } from "../../../lsp/config";
 import type { LspClient, ServerConfig } from "../../../lsp/types";
 import { fileToUri } from "../../../lsp/utils";
 import { resolveInside } from "./paths";
@@ -58,6 +61,27 @@ async function waitForPushDiagnostics(client: LspClient, uri: string): Promise<v
 	while (!client.diagnostics.has(uri) && Date.now() < deadline) {
 		await Bun.sleep(PUSH_DIAGNOSTICS_POLL_MS);
 	}
+}
+
+export function servers(root: string): { servers: WorkspaceLspServer[] } {
+	const runtimeByCommand = new Map(
+		getActiveClients()
+			.filter(server => server.cwd === root)
+			.map(server => [server.name, server] as const),
+	);
+	const servers = detectLspServers(root).map(({ name, config, resolvedCommand, detail }): WorkspaceLspServer => {
+		const runtime = runtimeByCommand.get(config.command);
+		const failure = runtime ? null : getLspClientError(config, root);
+		return {
+			name,
+			status: resolvedCommand ? (runtime?.status ?? (failure ? "error" : "available")) : "missing",
+			command: resolvedCommand ?? config.command,
+			args: config.args ?? [],
+			fileTypes: config.fileTypes,
+			detail: resolvedCommand ? (runtime?.detail ?? failure) : detail,
+		};
+	});
+	return { servers };
 }
 
 export async function sync(root: string, relPath: string, content?: string): Promise<{ servers: string[] }> {

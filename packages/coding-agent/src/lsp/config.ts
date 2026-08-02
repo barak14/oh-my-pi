@@ -417,14 +417,13 @@ function getConfigSources(cwd: string): ConfigSource[] {
 }
 
 /**
- * Load LSP configuration.
+ * Load and merge the configured LSP server candidates.
  *
  * Priority (highest to lowest):
  * 1. Project root: lsp.json/.lsp.json/lsp.yml/.lsp.yml/lsp.yaml/.lsp.yaml
  * 2. Project config dirs: .omp/lsp.*, .pi/lsp.*, .claude/lsp.* (+ hidden variants)
  * 3. User config dirs: ~/.omp/agent/lsp.*, ~/.pi/agent/lsp.*, ~/.claude/lsp.* (+ hidden variants)
  * 4. User home root: ~/lsp.*, ~/.lsp.*
- * 5. Auto-detect from project markers + available binaries
  *
  * Config files are merged from lowest to highest priority; later files override earlier settings.
  *
@@ -448,19 +447,15 @@ function getConfigSources(cwd: string): ConfigSource[] {
  * }
  * ```
  */
-export function loadConfig(cwd: string): LspConfig {
+function loadMergedConfig(cwd: string): LspConfig {
 	let mergedServers = coerceServerConfigs(DEFAULTS);
 
 	const configSources = getConfigSources(cwd).reverse();
-	let hasOverrides = false;
-
 	let idleTimeoutMs: number | undefined;
 	for (const source of configSources) {
 		const parsed = source.read();
 		if (!parsed) continue;
-		const hasServerOverrides = Object.keys(parsed.servers).length > 0;
-		if (hasServerOverrides) {
-			hasOverrides = true;
+		if (Object.keys(parsed.servers).length > 0) {
 			mergedServers = mergeServers(mergedServers, parsed.servers);
 		}
 		if (parsed.idleTimeoutMs !== undefined) {
@@ -468,38 +463,47 @@ export function loadConfig(cwd: string): LspConfig {
 		}
 	}
 
-	if (!hasOverrides) {
-		// Auto-detect: find servers based on project markers AND available binaries
-		const detected: Record<string, ServerConfig> = {};
-		const defaultsWithRuntime = applyRuntimeDefaults(mergedServers);
+	return { servers: applyRuntimeDefaults(mergedServers), idleTimeoutMs };
+}
 
-		for (const [name, config] of Object.entries(defaultsWithRuntime)) {
-			// Check if project has root markers for this language
-			if (!hasRootMarkers(cwd, config.rootMarkers)) continue;
+export interface DetectedLspServer {
+	name: string;
+	config: ServerConfig;
+	resolvedCommand: string | null;
+	detail: string | null;
+}
 
-			// Check if the language server binary is available (local or $PATH)
-			const resolved = resolveCommand(config.command, cwd);
-			if (!resolved) continue;
-
-			detected[name] = { ...config, resolvedCommand: resolved };
-		}
-
-		return { servers: detected, idleTimeoutMs };
+function matchConfiguredServers(cwd: string, servers: Record<string, ServerConfig>): DetectedLspServer[] {
+	const matches: DetectedLspServer[] = [];
+	for (const [name, config] of Object.entries(servers)) {
+		if (config.disabled || !hasRootMarkers(cwd, config.rootMarkers)) continue;
+		const resolvedCommand = resolveCommand(config.command, cwd);
+		matches.push({
+			name,
+			config: resolvedCommand ? { ...config, resolvedCommand } : config,
+			resolvedCommand,
+			detail: resolvedCommand ? null : `Command "${config.command}" was not found in project-local bins or PATH.`,
+		});
 	}
+	return matches;
+}
 
-	// Merge overrides with defaults and filter to available servers
-	const mergedWithRuntime = applyRuntimeDefaults(mergedServers);
-	const available: Record<string, ServerConfig> = {};
+/**
+ * Report every configured server whose root markers match this workspace.
+ * Unlike {@link loadConfig}, missing executables remain visible to callers.
+ */
+export function detectLspServers(cwd: string): DetectedLspServer[] {
+	return matchConfiguredServers(cwd, loadMergedConfig(cwd).servers);
+}
 
-	for (const [name, config] of Object.entries(mergedWithRuntime)) {
-		if (config.disabled) continue;
-		if (!hasRootMarkers(cwd, config.rootMarkers)) continue;
-		const resolved = resolveCommand(config.command, cwd);
-		if (!resolved) continue;
-		available[name] = { ...config, resolvedCommand: resolved };
+/** Load the runnable servers whose root markers match this workspace. */
+export function loadConfig(cwd: string): LspConfig {
+	const merged = loadMergedConfig(cwd);
+	const servers: Record<string, ServerConfig> = {};
+	for (const detected of matchConfiguredServers(cwd, merged.servers)) {
+		if (detected.resolvedCommand) servers[detected.name] = detected.config;
 	}
-
-	return { servers: available, idleTimeoutMs };
+	return { servers, idleTimeoutMs: merged.idleTimeoutMs };
 }
 
 // =============================================================================

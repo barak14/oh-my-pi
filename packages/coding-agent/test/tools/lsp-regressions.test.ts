@@ -3606,7 +3606,13 @@ describe("lsp regressions", () => {
 			idleTimeoutMs: undefined,
 		});
 		vi.spyOn(lspClient, "getActiveClients").mockReturnValue([
-			{ name: "typescript-language-server", status: "ready", fileTypes: [".ts"] },
+			{
+				name: "typescript-language-server",
+				status: "ready",
+				fileTypes: [".ts"],
+				cwd: process.cwd(),
+				detail: null,
+			},
 		]);
 
 		const tool = new LspTool(makeLspSession(process.cwd()));
