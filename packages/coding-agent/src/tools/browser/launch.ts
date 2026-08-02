@@ -357,6 +357,24 @@ async function resolveSystemChromium(): Promise<string | undefined> {
 	return undefined;
 }
 
+/**
+ * Locate a system Chrome/Chromium without touching the async download path or
+ * the `--version` probe that `resolveSystemChromium()` runs per candidate.
+ * Exported so real-browser tests can resolve a launch candidate synchronously:
+ * a top-level `await` in the probe module is not settled before an importing
+ * test file evaluates its `describe.skipIf(...)` gate (bun 1.3.14). Callers get
+ * the first candidate that exists and is executable and must validate it
+ * themselves, so this never writes the validated `resolveSystemChromium()`
+ * cache — it only reuses an already-validated hit.
+ */
+export function resolveSystemChromiumSync(): string | undefined {
+	if (resolvedChromium) return resolvedChromium;
+	for (const candidate of systemChromiumCandidates()) {
+		if (candidate && isExecutableFile(candidate)) return candidate;
+	}
+	return undefined;
+}
+
 /** Options shared by headless Chromium consumers. */
 export interface LaunchHeadlessOptions {
 	headless: boolean;
