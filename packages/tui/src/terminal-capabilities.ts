@@ -580,6 +580,11 @@ export const TERMINAL: RuntimeTerminal = (() => {
 	// ignores DECCARA) exercises the padded-string fallback. Integration tests opt
 	// in explicitly through setTerminalDeccara.
 	resolved.deccara = detectRectangularSgrSupport(resolved.id, Bun.env) && !isBunTestRuntime();
+	// OSC 66 text-sizing follows the same test-runtime rule as DECCARA: the
+	// static kitty capability would flip it on whenever the suite runs inside a
+	// kitty window (KITTY_WINDOW_ID), making heading rendering nondeterministic.
+	// Tests opt in explicitly through setTerminalTextSizing.
+	resolved.textSizing = resolved.textSizing && !isBunTestRuntime();
 	return resolved;
 })();
 
