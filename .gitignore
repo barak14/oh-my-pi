@@ -94,3 +94,7 @@ packages/coding-agent/bench/boot-baseline.json
 /bazel-oh-my-pi
 /.bazelrc.user
 bazel-iolaus
+# Bazel names its convenience symlink after the workspace directory, so a
+# worktree build leaves e.g. /bazel-worktree here. Unignored, biome traverses
+# the stale execroot it points at and root `bun check` dies on internalError/fs.
+/bazel-*
