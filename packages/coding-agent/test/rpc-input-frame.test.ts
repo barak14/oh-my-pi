@@ -329,6 +329,7 @@ describe("RpcInputDispatcher", () => {
 						messageCount: 0,
 						queuedMessageCount: 0,
 						todoPhases: [],
+						planMode: { enabled: false, paused: false, available: true },
 					},
 				};
 			}

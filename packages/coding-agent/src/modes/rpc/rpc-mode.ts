@@ -27,6 +27,7 @@ import { buildSkillPromptMessage, parseSkillInvocation } from "../../extensibili
 import { loadSlashCommands } from "../../extensibility/slash-commands";
 import type { MCPManager } from "../../mcp";
 import { type Theme, theme } from "../../modes/theme/theme";
+import { enterPlanMode, exitPlanMode, planModeAvailable } from "../../plan-mode/controller";
 import type { AgentSession } from "../../session/agent-session";
 import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
@@ -967,9 +968,29 @@ export async function createRpcSessionHost(options: RpcSessionHostOptions): Prom
 		uiContext: rpcUiContext,
 	});
 
-	// Output all agent events as JSON
+	// Plan mode is `plan_paused` only when a restored session carried that mode;
+	// the RPC surface itself never pauses (that is the TUI's third toggle state).
+	let planModePaused = session.sessionManager.buildSessionContext().mode === "plan_paused";
+	const planModeSnapshot = () => ({
+		enabled: session.getPlanModeState()?.enabled === true,
+		paused: planModePaused,
+		available: planModeAvailable(session),
+	});
+	let lastPlanModeKey = "";
+	const emitPlanModeUpdate = () => {
+		const { enabled, paused } = planModeSnapshot();
+		const key = `${enabled}:${paused}`;
+		if (key === lastPlanModeKey) return;
+		lastPlanModeKey = key;
+		output({ type: "plan_mode_update", enabled, paused });
+	};
+	emitPlanModeUpdate();
+
+	// Output all agent events as JSON. Plan mode can also fall away agent-side
+	// (a plan gets approved), so re-check the snapshot as events flow.
 	const unsubscribeEvents = session.subscribe(event => {
 		output(event);
+		emitPlanModeUpdate();
 	});
 
 	const getAvailableCommands = async () => buildAvailableSlashCommands(session);
@@ -1128,6 +1149,7 @@ export async function createRpcSessionHost(options: RpcSessionHostOptions): Prom
 						examples: tool.examples,
 					})),
 					contextUsage: session.getContextUsage(),
+					planMode: planModeSnapshot(),
 				};
 				return success(id, "get_state", state);
 			}
@@ -1271,6 +1293,25 @@ export async function createRpcSessionHost(options: RpcSessionHostOptions): Prom
 			case "set_thinking_level": {
 				session.setThinkingLevel(command.level);
 				return success(id, "set_thinking_level");
+			}
+
+			// =================================================================
+			// Plan mode
+			// =================================================================
+
+			case "set_plan_mode": {
+				if (command.enabled && !planModeAvailable(session)) {
+					return error(id, "set_plan_mode", "Plan mode is disabled in settings (plan.enabled).");
+				}
+				if (command.enabled) {
+					await enterPlanMode(session, { applyPlanModel: true, steerWhenStreaming: true });
+				} else {
+					await exitPlanMode(session);
+				}
+				planModePaused = false;
+				const snapshot = planModeSnapshot();
+				emitPlanModeUpdate();
+				return success(id, "set_plan_mode", { enabled: snapshot.enabled, paused: snapshot.paused });
 			}
 
 			case "cycle_thinking_level": {

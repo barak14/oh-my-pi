@@ -59,6 +59,9 @@ export type RpcCommand =
 	| { id?: string; type: "set_thinking_level"; level: ThinkingLevel }
 	| { id?: string; type: "cycle_thinking_level" }
 
+	// Plan mode
+	| { id?: string; type: "set_plan_mode"; enabled: boolean }
+
 	// Queue modes
 	| { id?: string; type: "set_steering_mode"; mode: "all" | "one-at-a-time" }
 	| { id?: string; type: "set_follow_up_mode"; mode: "all" | "one-at-a-time" }
@@ -117,6 +120,8 @@ export interface RpcSessionState {
 	messageCount: number;
 	queuedMessageCount: number;
 	todoPhases: TodoPhase[];
+	/** Plan mode: `available` mirrors the `plan.enabled` setting. */
+	planMode: { enabled: boolean; paused: boolean; available: boolean };
 	/** For session dump / export (plain-text parity with /dump). */
 	systemPrompt?: string[];
 	dumpTools?: Array<{ name: string; description: string; parameters: unknown; examples?: readonly ToolExample[] }>;
@@ -313,6 +318,15 @@ export type RpcResponse =
 			command: "cycle_thinking_level";
 			success: true;
 			data: { level: Effort } | null;
+	  }
+
+	// Plan mode
+	| {
+			id?: string;
+			type: "response";
+			command: "set_plan_mode";
+			success: true;
+			data: { enabled: boolean; paused: boolean };
 	  }
 
 	// Queue modes

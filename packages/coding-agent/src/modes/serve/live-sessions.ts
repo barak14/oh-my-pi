@@ -7,8 +7,11 @@
  * tab leaves the agent running; only an explicit close (or server shutdown)
  * disposes the session.
  */
+
+import { logger } from "@oh-my-pi/pi-utils";
 import type { ServerWebSocket } from "bun";
 import type { ServeSessionFactory } from "../../main";
+import { enterPlanMode, shouldArmPlanOnStartup } from "../../plan-mode/controller";
 import type { AgentSession } from "../../session/agent-session";
 import { createRpcSessionHost, type RpcSessionHost } from "../rpc/rpc-mode";
 
@@ -70,6 +73,18 @@ export class LiveSessionRegistry {
 		} catch (err) {
 			await session.dispose();
 			throw err;
+		}
+
+		// The TUI arms `plan.defaultOnStartup` during its bootstrap and print mode
+		// does it before the first prompt; serve had no equivalent, so the setting
+		// silently did nothing for desktop sessions. Resumed transcripts are
+		// excluded by the same fresh-session check the other two use.
+		if (shouldArmPlanOnStartup(session)) {
+			try {
+				await enterPlanMode(session, { applyPlanModel: true });
+			} catch (err) {
+				logger.warn("Failed to arm plan mode on session startup", { error: String(err) });
+			}
 		}
 
 		// Stable handle for the registry map; the session's own id mutates on

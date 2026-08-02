@@ -8,6 +8,7 @@ import {
 } from "@omp-desktop/protocol";
 import type { ServerWebSocket } from "bun";
 import type { WsData } from "../live-sessions";
+import * as commandsService from "./commands-service";
 import * as fsService from "./fs-service";
 import * as gitService from "./git-service";
 import * as lspService from "./lsp-service";
@@ -36,6 +37,7 @@ const HELLO_FEATURES = [
 	WORKSPACE_FEATURES.pty,
 	WORKSPACE_FEATURES.ptyAttach,
 	WORKSPACE_FEATURES.tasks,
+	WORKSPACE_FEATURES.commands,
 	WORKSPACE_FEATURES.lsp,
 	WORKSPACE_FEATURES.settings,
 	WORKSPACE_FEATURES.gitConfig,
@@ -413,6 +415,7 @@ const requestHandlers: { [K in WorkspaceRequestType]: RequestHandler<K> } = {
 		return null;
 	},
 	"workspace.tasks.list.request": (_ws, f) => tasksService.list(f.root),
+	"workspace.commands.list.request": async (_ws, f) => ({ commands: await commandsService.list(f.root) }),
 	"workspace.lsp.sync.request": (_ws, f) => lspService.sync(f.root, f.path, f.content),
 	"workspace.lsp.rpc.request": (_ws, f) => lspService.rpc(f.root, f.path, f.method, f.params),
 	"workspace.lsp.diagnostics.request": (_ws, f) => lspService.diagnostics(f.root, f.path),
