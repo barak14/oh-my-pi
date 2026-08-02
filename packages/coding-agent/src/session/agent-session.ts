@@ -9302,26 +9302,6 @@ export class AgentSession {
 		return reports;
 	}
 
-	/** Models whose live `/usage` reports map to a quantitative provider scope. */
-	getUsageReportingModelSelectors(reports: readonly UsageReport[]): string[] {
-		const modelsByProvider = new Map<string, Model[]>();
-		for (const model of this.#modelRegistry.getAvailable()) {
-			const models = modelsByProvider.get(model.provider) ?? [];
-			models.push(model);
-			modelsByProvider.set(model.provider, models);
-		}
-		const selectors = new Set<string>();
-		for (const [provider, models] of modelsByProvider) {
-			const modelIds = this.#modelRegistry.authStorage.getUsageReportingModelIds(
-				provider,
-				models.map(model => model.id),
-				reports,
-			);
-			for (const modelId of modelIds) selectors.add(`${provider}/${modelId}`);
-		}
-		return [...selectors].sort((left, right) => left.localeCompare(right));
-	}
-
 	/** List stored OAuth accounts for the current model provider and mark this session's active account. */
 	async listCurrentProviderOAuthAccounts(): Promise<SessionOAuthAccountList | undefined> {
 		const provider = this.model?.provider;

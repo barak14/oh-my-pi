@@ -21,7 +21,7 @@ function renderPresentedBlocks(value: unknown): string {
 }
 
 function createUsageSessionDouble() {
-	return { getUsageReportingModelSelectors: () => [] };
+	return {};
 }
 
 describe("CommandController /usage", () => {
