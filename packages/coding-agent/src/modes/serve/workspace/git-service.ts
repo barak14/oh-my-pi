@@ -783,7 +783,8 @@ export async function fileVersions(cwd: string, mode: GitDiffMode, relPath: stri
 		return { original, modified };
 	}
 	// The original side: the index for `unstaged`, a revision otherwise.
-	const originalSpec = mode === "unstaged" ? `:${relPath}` : `${mode === "branch" ? await mergeBase(cwd) : "HEAD"}:${relPath}`;
+	const originalSpec =
+		mode === "unstaged" ? `:${relPath}` : `${mode === "branch" ? await mergeBase(cwd) : "HEAD"}:${relPath}`;
 	const mime = imageMimeForPath(relPath);
 	if (mime) {
 		const originalBytes = await gitBuffer(cwd, ["show", originalSpec]);
@@ -1133,7 +1134,8 @@ export interface GitRemote {
 const REMOTE_NAME_PATTERN = /^[A-Za-z0-9._-]+$/;
 
 function assertRemoteName(name: string): void {
-	if (!REMOTE_NAME_PATTERN.test(name)) throw new InvalidGitRequestError(`invalid remote name: ${JSON.stringify(name)}`);
+	if (!REMOTE_NAME_PATTERN.test(name))
+		throw new InvalidGitRequestError(`invalid remote name: ${JSON.stringify(name)}`);
 }
 
 function assertRemoteUrl(url: string): void {

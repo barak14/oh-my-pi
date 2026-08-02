@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { MetaEntry, MetaPatch } from "@omp-desktop/protocol";
 import { getAgentDir } from "@oh-my-pi/pi-utils";
+import type { MetaEntry, MetaPatch } from "@omp-desktop/protocol";
 
 export const DEFAULT_META_ENTRY: MetaEntry = {
 	archived: false,
@@ -78,7 +78,8 @@ export class WorkspaceMetaStore {
 	async update(root: string, sessionPath: string, patch: MetaPatch): Promise<MetaEntry> {
 		const data = await this.#load();
 		const normalizedRoot = normalizeMetaRoot(root);
-		const rootEntries = (data.roots[normalizedRoot] ??= {});
+		data.roots[normalizedRoot] ??= {};
+		const rootEntries = data.roots[normalizedRoot];
 		const next = applyPatch(rootEntries[sessionPath] ?? DEFAULT_META_ENTRY, patch);
 		rootEntries[sessionPath] = next;
 		await this.#persist(data);
@@ -102,7 +103,10 @@ export class WorkspaceMetaStore {
 		const body = `${JSON.stringify(data, null, 2)}\n`;
 		const write = async () => {
 			await fs.mkdir(path.dirname(this.path), { recursive: true });
-			const tmp = path.join(path.dirname(this.path), `.${path.basename(this.path)}.${process.pid}.${Date.now()}.tmp`);
+			const tmp = path.join(
+				path.dirname(this.path),
+				`.${path.basename(this.path)}.${process.pid}.${Date.now()}.tmp`,
+			);
 			await fs.writeFile(tmp, body, { encoding: "utf8", mode: 0o600 });
 			await fs.rename(tmp, this.path);
 		};
