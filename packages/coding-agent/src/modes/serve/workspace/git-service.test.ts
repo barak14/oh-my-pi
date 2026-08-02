@@ -8,6 +8,7 @@ import {
 	applyPatch,
 	configSetUser,
 	configUser,
+	log,
 	parseBlamePorcelain,
 	parseFileLog,
 	remoteAdd,
@@ -349,5 +350,110 @@ describe("config user + remotes", () => {
 		await expect(remoteRemove(repo, "../escape")).rejects.toThrow("invalid remote name");
 		await expect(remoteSetUrl(repo, "origin", "   ")).rejects.toThrow("remote url must not be empty");
 		await expect(remoteAdd(repo, "origin", "")).rejects.toThrow("remote url must not be empty");
+	});
+});
+
+describe("log traversal options", () => {
+	let repo = "";
+
+	const run = async (cwd: string, args: string[], at?: { author: number; commit: number }) => {
+		const { stdout } = await execFileAsync("git", args, {
+			cwd,
+			env: at
+				? {
+						...process.env,
+						GIT_AUTHOR_DATE: `@${at.author} +0000`,
+						GIT_COMMITTER_DATE: `@${at.commit} +0000`,
+					}
+				: process.env,
+		});
+		return stdout;
+	};
+	const commit = async (name: string, at: { author: number; commit: number }) => {
+		await fs.writeFile(path.join(repo, `${name}.txt`), `${name}\n`);
+		await run(repo, ["add", "."]);
+		await run(repo, ["commit", "-q", "-m", name], at);
+	};
+	const subjects = async (options: Parameters<typeof log>[1]) =>
+		(await log(repo, options)).map(entry => entry.subject);
+
+	beforeEach(async () => {
+		repo = await fs.mkdtemp(path.join(os.tmpdir(), "omp-git-log-test-"));
+		await run(repo, ["init", "-q", "-b", "main"]);
+		await run(repo, ["config", "user.email", "test@example.com"]);
+		await run(repo, ["config", "user.name", "Test"]);
+	});
+
+	afterEach(async () => {
+		await fs.rm(repo, { recursive: true, force: true });
+	});
+
+	/**
+	 * base ─ a1 ─ a2 ─ merge     side b1 branches off base and merges in.
+	 * Commit times: a1 200, b1 300, a2 400, merge 500.
+	 * Author times: a1 200, b1 450, a2 400, merge 500 — so b1 sorts after a2
+	 * by author time but before it by commit time.
+	 */
+	async function buildForkedHistory(): Promise<void> {
+		await commit("base", { author: 100, commit: 100 });
+		await run(repo, ["branch", "side"]);
+		await commit("a1", { author: 200, commit: 200 });
+		await run(repo, ["checkout", "-q", "side"]);
+		await commit("b1", { author: 450, commit: 300 });
+		await run(repo, ["checkout", "-q", "main"]);
+		await commit("a2", { author: 400, commit: 400 });
+		await run(repo, ["merge", "-q", "--no-ff", "-m", "merge", "side"], { author: 500, commit: 500 });
+	}
+
+	it("groups a branch's commits under topo order but interleaves them by commit time under date order", async () => {
+		await buildForkedHistory();
+
+		const topo = await subjects({ maxCount: 20, order: "topo" });
+		const date = await subjects({ maxCount: 20, order: "date" });
+
+		// Topological traversal never splits one line of history…
+		expect(Math.abs(topo.indexOf("a1") - topo.indexOf("a2"))).toBe(1);
+		// …while commit-time order drops b1 (300) between a2 (400) and a1 (200).
+		expect(date).toEqual(["merge", "a2", "b1", "a1", "base"]);
+	});
+
+	it("sorts by author time when asked, which reorders commits the committer wrote later", async () => {
+		await buildForkedHistory();
+
+		// b1 was committed before a2 but authored after it.
+		expect(await subjects({ maxCount: 20, order: "author-date" })).toEqual(["merge", "b1", "a2", "a1", "base"]);
+	});
+
+	it("defaults to topological order when none is given", async () => {
+		await buildForkedHistory();
+
+		expect(await subjects({ maxCount: 20 })).toEqual(await subjects({ maxCount: 20, order: "topo" }));
+	});
+
+	it("follows only the first parent of a merge when traversing one tip", async () => {
+		await buildForkedHistory();
+
+		const wholeBranch = await subjects({ maxCount: 20, refs: ["main"] });
+		const firstParentOnly = await subjects({ maxCount: 20, refs: ["main"], firstParent: true });
+
+		expect(wholeBranch).toContain("b1");
+		expect(firstParentOnly).toEqual(["merge", "a2", "a1", "base"]);
+	});
+
+	it("still lists a merged branch's commits when that branch is its own traversal tip", async () => {
+		await buildForkedHistory();
+
+		// "Show All" adds --branches, so `side` is a tip in its own right and
+		// first-parent traversal from it cannot hide b1.
+		expect(await subjects({ maxCount: 20, firstParent: true })).toContain("b1");
+	});
+
+	it("surfaces commits no ref reaches once reflog tips are added", async () => {
+		await commit("base", { author: 100, commit: 100 });
+		await commit("orphan", { author: 200, commit: 200 });
+		await run(repo, ["reset", "-q", "--hard", "HEAD~1"]);
+
+		expect(await subjects({ maxCount: 20 })).toEqual(["base"]);
+		expect(await subjects({ maxCount: 20, reflog: true })).toContain("orphan");
 	});
 });

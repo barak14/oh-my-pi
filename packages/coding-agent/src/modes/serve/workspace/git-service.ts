@@ -290,7 +290,19 @@ export interface GitLogOptions {
 	 * (letting the client anchor the stash to it instead of orphaning it).
 	 */
 	includeStashes?: boolean;
+	/** Traversal order; defaults to `topo` (stable lanes for the graph). */
+	order?: "topo" | "date" | "author-date";
+	/** Follow only the first parent of each merge. */
+	firstParent?: boolean;
+	/** Add reflog entries as tips, surfacing commits no ref reaches anymore. */
+	reflog?: boolean;
 }
+
+const LOG_ORDER_FLAG: Record<NonNullable<GitLogOptions["order"]>, string> = {
+	topo: "--topo-order",
+	date: "--date-order",
+	"author-date": "--author-date-order",
+};
 
 /** Parse the byte-safe record format emitted by {@link log}. */
 export function parseLogRecords(raw: string): GitLogCommit[] {
@@ -328,16 +340,18 @@ async function stashBaseRevs(cwd: string): Promise<string[]> {
 		.map(hash => `${hash}^1`);
 }
 
-/** Read one page of commits in stable topological order for the graph view. */
+/** Read one page of commits for the graph view; ordering defaults to topological. */
 export async function log(cwd: string, options: GitLogOptions): Promise<GitLogCommit[]> {
 	const args = [
 		"log",
-		"--topo-order",
+		LOG_ORDER_FLAG[options.order ?? "topo"],
 		"--no-color",
 		"-z",
 		"--format=%H%x1f%P%x1f%an%x1f%ae%x1f%ct%x1f%s",
 		`--max-count=${options.maxCount}`,
 	];
+	if (options.firstParent) args.push("--first-parent");
+	if (options.reflog) args.push("--reflog");
 	if (options.skip) args.push(`--skip=${options.skip}`);
 	for (const author of options.authors ?? []) args.push(`--author=${escapeGitRegexLiteral(author)}`);
 	if (options.simplifyByDecoration) args.push("--simplify-by-decoration");
