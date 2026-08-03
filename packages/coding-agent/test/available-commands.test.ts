@@ -1,5 +1,8 @@
-import { describe, expect, test } from "bun:test";
-import { buildAvailableSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/available-commands";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import {
+	AvailableSlashCommandsCache,
+	buildAvailableSlashCommands,
+} from "@oh-my-pi/pi-coding-agent/slash-commands/available-commands";
 
 describe("buildAvailableSlashCommands", () => {
 	test("returns RPC-safe command metadata with stable sources", async () => {
@@ -123,5 +126,105 @@ describe("buildAvailableSlashCommands", () => {
 		);
 
 		expect(commands.find(command => command.name === "legacy")?.source).toBe("custom");
+	});
+});
+
+describe("AvailableSlashCommandsCache", () => {
+	afterEach(() => {
+		spyOn(Date, "now").mockRestore();
+	});
+
+	/**
+	 * The loader stands in for the workspace scan `buildAvailableSlashCommands`
+	 * performs once per build, so counting its calls counts rebuilds.
+	 */
+	const makeCache = (cwd: () => string = () => "/repo") => {
+		let loads = 0;
+		const cache = new AvailableSlashCommandsCache(
+			{
+				customCommands: [],
+				skills: [],
+				sessionManager: { getCwd: cwd },
+				setSlashCommands() {},
+			} as never,
+			async () => {
+				loads++;
+				return [];
+			},
+		);
+		return { cache, loads: () => loads };
+	};
+
+	test("serves repeat requests from one build", async () => {
+		const { cache, loads } = makeCache();
+
+		const first = await cache.get();
+		for (let i = 0; i < 50; i++) expect(await cache.get()).toBe(first);
+
+		expect(loads()).toBe(1);
+	});
+
+	test("collapses concurrent requests onto a single in-flight build", async () => {
+		const { cache, loads } = makeCache();
+
+		const results = await Promise.all(Array.from({ length: 50 }, () => cache.get()));
+
+		expect(loads()).toBe(1);
+		for (const result of results) expect(result).toBe(results[0]);
+	});
+
+	test("rebuilds after invalidate", async () => {
+		const { cache, loads } = makeCache();
+
+		const before = await cache.get();
+		cache.invalidate();
+		const after = await cache.get();
+
+		expect(loads()).toBe(2);
+		expect(after).not.toBe(before);
+	});
+
+	test("never publishes a build that was invalidated while in flight", async () => {
+		const { cache, loads } = makeCache();
+
+		const stale = cache.get();
+		cache.invalidate();
+		await stale;
+
+		// The in-flight build settled after the invalidation, so it must not have
+		// become the cached entry — the next read rebuilds instead of serving it.
+		const rebuilt = await cache.get();
+		expect(loads()).toBe(2);
+		// ...and that rebuild is the one that gets cached.
+		expect(await cache.get()).toBe(rebuilt);
+		expect(loads()).toBe(2);
+	});
+
+	test("rebuilds when the session cwd changes", async () => {
+		let cwd = "/repo";
+		const { cache, loads } = makeCache(() => cwd);
+
+		await cache.get();
+		await cache.get();
+		expect(loads()).toBe(1);
+
+		cwd = "/other";
+		await cache.get();
+		expect(loads()).toBe(2);
+	});
+
+	test("re-scans on-disk command files once the refresh window elapses", async () => {
+		const clock = spyOn(Date, "now");
+		clock.mockReturnValue(10_000);
+		const { cache, loads } = makeCache();
+
+		await cache.get();
+		clock.mockReturnValue(10_999);
+		await cache.get();
+		expect(loads()).toBe(1);
+
+		clock.mockReturnValue(11_001);
+		await cache.get();
+		expect(loads()).toBe(2);
 	});
 });

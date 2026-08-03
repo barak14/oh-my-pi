@@ -31,7 +31,7 @@ import { enterPlanMode, exitPlanMode, planModeAvailable } from "../../plan-mode/
 import type { AgentSession } from "../../session/agent-session";
 import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
-import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
+import { AvailableSlashCommandsCache } from "../../slash-commands/available-commands";
 import type { LspStartupServerInfo } from "../../tools";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type { EventBus } from "../../utils/event-bus";
@@ -1059,7 +1059,13 @@ export async function createRpcSessionHost(options: RpcSessionHostOptions): Prom
 		emitPlanModeUpdate();
 	});
 
-	const getAvailableCommands = async () => buildAvailableSlashCommands(session);
+	// `get_available_commands` is client-driven, so the advertisement is memoized
+	// here rather than rebuilt per request: a client that asks in a render loop
+	// would otherwise pin a core re-scanning the workspace (one desktop build
+	// issued ~855 requests/second). Every session-bound source announces its own
+	// changes through `subscribeCommandMetadataChanged` below, which drops the memo.
+	const availableCommands = new AvailableSlashCommandsCache(session);
+	const getAvailableCommands = () => availableCommands.get();
 	const reloadPluginState = async () => {
 		const cwd = session.sessionManager.getCwd();
 		const projectPath = await resolveActiveProjectRegistryPath(cwd);
@@ -1073,6 +1079,7 @@ export async function createRpcSessionHost(options: RpcSessionHostOptions): Prom
 		output({ type: "available_commands_update", commands: await getAvailableCommands() });
 	};
 	const unsubscribeCommandMetadata = session.subscribeCommandMetadataChanged(() => {
+		availableCommands.invalidate();
 		void emitAvailableCommandsUpdate();
 	});
 	await emitAvailableCommandsUpdate();
