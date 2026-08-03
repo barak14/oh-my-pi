@@ -82,7 +82,10 @@ export async function enterPlanMode(
 		return { planFilePath: existing.planFilePath, previousTools: existing.previousTools ?? [] };
 	}
 
-	const planFilePath = options.planFilePath ?? session.getPlanReferencePath() ?? DEFAULT_PLAN_FILE;
+	// `getPlanReferencePath()` returns "" until a plan is actually approved, so
+	// this has to be a falsy check: `??` would hand plan mode an empty path on
+	// every fresh session.
+	const planFilePath = options.planFilePath || session.getPlanReferencePath() || DEFAULT_PLAN_FILE;
 	const previousTools = session.getEnabledToolNames();
 	// `plan-mode-active.md` tells the agent to draft the plan with `write` and
 	// refine it with `edit`, and plan approval is itself a `write` to

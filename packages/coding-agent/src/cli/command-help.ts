@@ -84,6 +84,10 @@ export const sayHelp = {
 
 export const searchHelp = { description: "Test web search providers" } satisfies CommandMetadata;
 
+export const serveHelp = {
+	description: "Run Oh My Pi as a local web UI server",
+} satisfies CommandMetadata;
+
 export const shareHelp = {
 	description: "Share a saved session via an encrypted link (same as /share)",
 } satisfies CommandMetadata;

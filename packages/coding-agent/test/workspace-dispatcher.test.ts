@@ -204,6 +204,7 @@ describe("workspace websocket dispatcher", () => {
 				"pty",
 				"pty_attach",
 				"tasks",
+				"commands",
 				"lsp",
 				"settings",
 				"git_config",
