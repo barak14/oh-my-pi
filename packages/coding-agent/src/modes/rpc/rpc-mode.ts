@@ -352,6 +352,64 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 	})();
 }
 
+/**
+ * Commands that only *read* session state. They bypass the serial queue: a
+ * client that reattaches to a live session must be able to rebuild its view
+ * (transcript, state, model list) even when the queue's head is a command that
+ * never settles — an agent turn waiting on a dialog whose asker is gone, or a
+ * provider refresh with no deadline. Before this, one such command silently
+ * starved every later `get_*` and the only recovery was restarting the daemon.
+ *
+ * Reads answer with a snapshot taken when they run, so a client that pairs a
+ * mutation with a read MUST correlate on `id` and re-read on the state frames
+ * the mutation emits, exactly as it already does for `bash`.
+ */
+const QUERY_COMMANDS: Record<string, true> = {
+	get_state: true,
+	get_messages: true,
+	get_messages_page: true,
+	get_available_models: true,
+};
+
+/**
+ * Interrupts. An interrupt queued behind the work it is meant to cut short is
+ * not an interrupt, so these dispatch immediately — the same guarantee the TUI
+ * gives Escape. `abort_and_prompt` is deliberately absent: it starts a new turn
+ * and must keep its place in line.
+ */
+const INTERRUPT_COMMANDS: Record<string, true> = {
+	abort: true,
+	abort_bash: true,
+};
+
+/**
+ * Longest a teardown waits for accepted work to settle. A wedged command would
+ * otherwise propagate into `DELETE /api/live/:id` and server shutdown, leaving
+ * "restart the daemon" as the only way out of one stuck session.
+ */
+const DISPOSE_DRAIN_TIMEOUT_MS = 5_000;
+
+/** Await tracked tasks; with `timeoutMs`, give up on whatever is still pending. */
+async function drainTracked(tasks: Set<Promise<void>>, timeoutMs?: number): Promise<void> {
+	const deadline = timeoutMs === undefined ? null : Date.now() + timeoutMs;
+	while (tasks.size > 0) {
+		const settled = Promise.allSettled(Array.from(tasks)).then(() => undefined);
+		if (deadline === null) {
+			await settled;
+			continue;
+		}
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) return;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const timer = setTimeout(resolve, remaining);
+		try {
+			await Promise.race([settled, promise]);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+}
+
 /** Serializes ordinary RPC commands while allowing control frames to dispatch immediately. */
 export class RpcInputDispatcher {
 	#tail: Promise<void> = Promise.resolve();
@@ -375,11 +433,17 @@ export class RpcInputDispatcher {
 				return;
 			}
 
-			const task = this.#tail.then(
-				() => this.#dispatchSerialCommand(command),
-				() => this.#dispatchSerialCommand(command),
-			);
-			this.#tail = task.catch(() => {});
+			// Snapshot reads run beside the queue so a wedged command cannot hide
+			// the transcript, session state or model list from a client; interrupts
+			// run beside it so a stop always reaches the turn it targets.
+			const immediate = QUERY_COMMANDS[command.type] === true || INTERRUPT_COMMANDS[command.type] === true;
+			const task = immediate
+				? this.#runCommand(command)
+				: this.#tail.then(
+						() => this.#runCommand(command),
+						() => this.#runCommand(command),
+					);
+			if (!immediate) this.#tail = task.catch(() => {});
 			this.#tasks.add(task);
 			void task.finally(() => {
 				this.#tasks.delete(task);
@@ -390,14 +454,15 @@ export class RpcInputDispatcher {
 		}
 	}
 
-	/** Await every accepted serial command, including commands queued before EOF. */
-	async drain(): Promise<void> {
-		while (this.#tasks.size > 0) {
-			await Promise.allSettled(Array.from(this.#tasks));
-		}
+	/**
+	 * Await every accepted command, including commands queued before EOF.
+	 * `timeoutMs` caps the wait so teardown cannot inherit a wedged command.
+	 */
+	drain(timeoutMs?: number): Promise<void> {
+		return drainTracked(this.#tasks, timeoutMs);
 	}
 
-	async #dispatchSerialCommand(command: RpcCommand): Promise<void> {
+	async #runCommand(command: RpcCommand): Promise<void> {
 		try {
 			const awaited = dispatchRpcInputFrame(command, this.#deps);
 			if (awaited) await awaited;
@@ -449,11 +514,12 @@ export class RpcShutdownCoordinator {
 		});
 	}
 
-	/** Await every tracked task, including tasks tracked while draining. */
-	async drain(): Promise<void> {
-		while (this.#tasks.size > 0) {
-			await Promise.allSettled(Array.from(this.#tasks));
-		}
+	/**
+	 * Await every tracked task, including tasks tracked while draining.
+	 * `timeoutMs` caps the wait so teardown cannot inherit a wedged `bash`.
+	 */
+	drain(timeoutMs?: number): Promise<void> {
+		return drainTracked(this.#tasks, timeoutMs);
 	}
 
 	/**
@@ -1583,12 +1649,14 @@ export async function createRpcSessionHost(options: RpcSessionHostOptions): Prom
 			disposed = true;
 			// Fail pending side-channel requests first so active/queued commands can
 			// settle, then drain accepted work (transport EOF ends the frame stream,
-			// not in-flight background tasks).
+			// not in-flight background tasks). The drains are bounded: a command that
+			// never settles must not hold the caller — `DELETE /api/live/:id` is the
+			// recovery path for exactly that state.
 			pendingExtensionRequests.rejectAll("RPC client disconnected before extension UI response completed");
 			hostToolBridge.close("RPC client disconnected before host tool execution completed");
 			hostUriBridge.clear("RPC client disconnected before host URI request completed");
-			await inputDispatcher.drain();
-			await shutdownCoordinator.drain();
+			await inputDispatcher.drain(DISPOSE_DRAIN_TIMEOUT_MS);
+			await shutdownCoordinator.drain(DISPOSE_DRAIN_TIMEOUT_MS);
 			unsubscribeEvents();
 			unsubscribeCommandMetadata();
 			subagentRegistry?.dispose();

@@ -308,37 +308,15 @@ describe("RpcInputDispatcher", () => {
 				await releaseFirst.promise;
 				return { id: command.id, type: "response", command: "abort_retry", success: true };
 			}
-			if (command.type === "get_state") {
-				return {
-					id: command.id,
-					type: "response",
-					command: "get_state",
-					success: true,
-					data: {
-						thinkingLevel: undefined,
-						isStreaming: false,
-						isCompacting: false,
-						steeringMode: "all",
-						followUpMode: "all",
-						interruptMode: "immediate",
-						sessionId: "session-1",
-						autoCompactionEnabled: false,
-						fastModeEnabled: false,
-						fastModeActive: false,
-						tokensPerSecond: null,
-						messageCount: 0,
-						queuedMessageCount: 0,
-						todoPhases: [],
-						planMode: { enabled: false, paused: false, available: true },
-					},
-				};
+			if (command.type === "set_auto_retry") {
+				return { id: command.id, type: "response", command: "set_auto_retry", success: true };
 			}
 			throw new Error(`unexpected command type: ${command.type}`);
 		});
 		const dispatcher = new RpcInputDispatcher({ deps });
 
 		dispatcher.dispatch({ id: "first", type: "abort_retry" });
-		dispatcher.dispatch({ id: "second", type: "get_state" });
+		dispatcher.dispatch({ id: "second", type: "set_auto_retry", enabled: true });
 		await flushMicrotasks();
 
 		expect(started).toEqual(["abort_retry"]);
@@ -347,10 +325,88 @@ describe("RpcInputDispatcher", () => {
 		releaseFirst.resolve();
 		await dispatcher.drain();
 
-		expect(started).toEqual(["abort_retry", "get_state"]);
+		expect(started).toEqual(["abort_retry", "set_auto_retry"]);
 		expect((outputs[0] as RpcResponse).id).toBe("first");
 		expect((outputs[1] as RpcResponse).id).toBe("second");
-		expect((outputs[1] as RpcResponse).command).toBe("get_state");
+		expect((outputs[1] as RpcResponse).command).toBe("set_auto_retry");
+	});
+
+	// A reattaching client (app restarted) must be able to rebuild its view even
+	// when the session's queue head never settles — otherwise the transcript and
+	// model picker stay empty until the whole daemon is restarted.
+	test("snapshot queries answer while a serial command is wedged", async () => {
+		const started: string[] = [];
+		const { deps, outputs } = makeDeps(async command => {
+			started.push(command.type);
+			// The wedged head: a turn awaiting a dialog nobody will answer.
+			if (command.type === "prompt") return await new Promise<RpcResponse>(() => {});
+			if (command.type === "get_messages") {
+				return { id: command.id, type: "response", command: "get_messages", success: true, data: { messages: [] } };
+			}
+			if (command.type === "get_available_models") {
+				return {
+					id: command.id,
+					type: "response",
+					command: "get_available_models",
+					success: true,
+					data: { models: [] },
+				};
+			}
+			throw new Error(`unexpected command type: ${command.type}`);
+		});
+		const dispatcher = new RpcInputDispatcher({ deps });
+
+		dispatcher.dispatch({ id: "wedged", type: "prompt", message: "hangs forever" });
+		dispatcher.dispatch({ id: "messages", type: "get_messages" });
+		dispatcher.dispatch({ id: "models", type: "get_available_models" });
+		dispatcher.dispatch({ id: "mutation", type: "set_auto_retry", enabled: true });
+		await flushMicrotasks();
+
+		expect(outputs.map(frame => (frame as RpcResponse).id)).toEqual(["messages", "models"]);
+		// The mutation is still behind the wedged head; only reads overtake it.
+		expect(started).toContain("prompt");
+		expect(started).not.toContain("set_auto_retry");
+	});
+
+	// Stop must reach the turn it targets, not sit behind whatever the client
+	// sent before it (a steer awaiting the turn boundary, say).
+	test("abort overtakes a queued command while the turn is still running", async () => {
+		const releaseSteer = Promise.withResolvers<void>();
+		const { deps, outputs } = makeDeps(async command => {
+			if (command.type === "steer") {
+				await releaseSteer.promise;
+				return { id: command.id, type: "response", command: "steer", success: true };
+			}
+			if (command.type === "abort") {
+				return { id: command.id, type: "response", command: "abort", success: true };
+			}
+			throw new Error(`unexpected command type: ${command.type}`);
+		});
+		const dispatcher = new RpcInputDispatcher({ deps });
+
+		dispatcher.dispatch({ id: "steer-1", type: "steer", message: "keep going but…" });
+		dispatcher.dispatch({ id: "stop", type: "abort" });
+		await flushMicrotasks();
+
+		expect(outputs.map(frame => (frame as RpcResponse).id)).toEqual(["stop"]);
+
+		releaseSteer.resolve();
+		await dispatcher.drain();
+		expect(outputs.map(frame => (frame as RpcResponse).id)).toEqual(["stop", "steer-1"]);
+	});
+
+	test("drain gives up on a wedged command once its timeout elapses", async () => {
+		const { deps } = makeDeps(async command => {
+			if (command.type === "prompt") return await new Promise<RpcResponse>(() => {});
+			throw new Error(`unexpected command type: ${command.type}`);
+		});
+		const dispatcher = new RpcInputDispatcher({ deps });
+
+		dispatcher.dispatch({ id: "wedged", type: "prompt", message: "hangs forever" });
+		const startedAt = Date.now();
+		await dispatcher.drain(50);
+
+		expect(Date.now() - startedAt).toBeLessThan(2_000);
 	});
 
 	test("serial command rejection emits an error response and does not poison the queue", async () => {
