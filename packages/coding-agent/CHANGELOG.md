@@ -607,6 +607,11 @@
 
 - Upgraded the bundled omptype schema engine: intersection and pipe operators, bigint and RegExp literals in the string DSL, Standard Schema V1 interop, JSON Schema import via fromJsonSchema(), and richer union/collection error reporting.
 
+### Fixed
+
+- Tool parameter schemas emit required properties before optional ones again (each group in declaration order) after the omptype JSON Schema emitter rewrite dropped that partition.
+- `pi.typebox`'s `Type.Object` no longer throws `optional key … cannot specify a default` when a property combines `Type.Optional(...)` with a `default`; the property stays optional on the wire and keeps its default.
+
 ## [17.2.7] - 2026-08-03
 
 ### Changed
