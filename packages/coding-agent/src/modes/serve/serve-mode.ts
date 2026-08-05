@@ -100,7 +100,16 @@ export async function startServeServer(
 				if (!registry.has(liveId)) {
 					return Response.json({ error: "unknown live session" }, { status: 404 });
 				}
-				if (srv.upgrade(req, { data: { kind: "live", liveId } })) {
+				// A reconnecting subscriber names the last frame it applied so the
+				// registry can replay the gap instead of making it re-fetch the
+				// whole transcript. A first attach omits the parameter entirely, and
+				// `Number(null)` is 0 — so an absent value must not reach the parse,
+				// or every fresh socket would claim it had already applied nothing
+				// and get the whole backlog replayed.
+				const requestedSeq = url.searchParams.get("afterSeq");
+				const parsedSeq = requestedSeq === null ? Number.NaN : Number(requestedSeq);
+				const afterSeq = Number.isSafeInteger(parsedSeq) && parsedSeq >= 0 ? parsedSeq : undefined;
+				if (srv.upgrade(req, { data: { kind: "live", liveId, afterSeq } })) {
 					return undefined;
 				}
 				return Response.json({ error: "websocket upgrade required" }, { status: 400 });
@@ -122,11 +131,11 @@ export async function startServeServer(
 					openWorkspaceSocket(ws);
 					return;
 				}
+				// `addSocket` sends the `ready` frame itself: it carries the resume
+				// verdict and must precede any replayed frames.
 				if (!registry.addSocket(ws.data.liveId, ws)) {
 					ws.close(1011, "unknown live session");
-					return;
 				}
-				ws.send(JSON.stringify({ type: "ready" }));
 			},
 			message(ws, raw) {
 				const message = typeof raw === "string" ? raw : Buffer.from(raw);

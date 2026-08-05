@@ -14,9 +14,14 @@ import type { ServeSessionFactory } from "../../main";
 import { enterPlanMode, shouldArmPlanOnStartup } from "../../plan-mode/controller";
 import type { AgentSession } from "../../session/agent-session";
 import { createRpcSessionHost, type RpcSessionHost } from "../rpc/rpc-mode";
+import { LiveFrameStream, type ResumeOutcome } from "./live-frame-stream";
 
-/** Per-socket data attached at upgrade time. */
-export type WsData = { kind: "live"; liveId: string } | { kind: "workspace" };
+/**
+ * Per-socket data attached at upgrade time. `afterSeq` is the `serverSeq` of
+ * the last frame a reconnecting live subscriber applied; absent on a first
+ * attach, which hydrates instead of resuming.
+ */
+export type WsData = { kind: "live"; liveId: string; afterSeq?: number } | { kind: "workspace" };
 
 export interface LiveSessionInfo {
 	id: string;
@@ -30,7 +35,7 @@ interface LiveSession {
 	cwd: string;
 	session: AgentSession;
 	host: RpcSessionHost;
-	sockets: Set<ServerWebSocket<WsData>>;
+	stream: LiveFrameStream;
 	/** Epoch ms since the last subscriber detached; null while any socket is attached. */
 	idleSince: number | null;
 }
@@ -90,15 +95,10 @@ export class LiveSessionRegistry {
 		// Stable handle for the registry map; the session's own id mutates on
 		// new_session/switch_session frames, so callers address the handle.
 		const id = session.sessionId;
-		const sockets = new Set<ServerWebSocket<WsData>>();
+		const stream = new LiveFrameStream();
 		const host = await createRpcSessionHost({
 			session,
-			output: frame => {
-				const serialized = JSON.stringify(frame);
-				for (const ws of sockets) {
-					ws.send(serialized);
-				}
-			},
+			output: frame => stream.broadcast(frame),
 			setToolUIContext,
 			eventBus,
 			lspServers,
@@ -107,7 +107,7 @@ export class LiveSessionRegistry {
 				await this.close(id);
 			},
 		});
-		this.#sessions.set(id, { id, cwd, session, host, sockets, idleSince: Date.now() });
+		this.#sessions.set(id, { id, cwd, session, host, stream, idleSince: Date.now() });
 		return { id, cwd, sessionPath: session.sessionFile ?? "", streaming: session.isStreaming };
 	}
 
@@ -118,10 +118,10 @@ export class LiveSessionRegistry {
 		this.#sessions.delete(id);
 		await live.host.dispose();
 		await live.session.dispose();
-		for (const ws of live.sockets) {
+		for (const ws of live.stream.sockets) {
 			ws.close(1001, "session closed");
 		}
-		live.sockets.clear();
+		live.stream.sockets.clear();
 		return true;
 	}
 
@@ -130,12 +130,25 @@ export class LiveSessionRegistry {
 		await Promise.allSettled(ids.map(id => this.close(id)));
 	}
 
-	/** Attach a subscriber socket; false when the live session is unknown. */
+	/**
+	 * Attach a subscriber socket; false when the live session is unknown.
+	 *
+	 * The socket is told where the stream stands before it starts receiving live
+	 * frames. A reconnecting subscriber that named an `afterSeq` still covered by
+	 * the backlog gets the frames it missed replayed here — ahead of joining the
+	 * broadcast set, so replay can never interleave with new output.
+	 */
 	addSocket(id: string, ws: ServerWebSocket<WsData>): boolean {
 		if (ws.data.kind !== "live") return false;
 		const live = this.#sessions.get(id);
 		if (!live) return false;
-		live.sockets.add(ws);
+		const { afterSeq } = ws.data;
+		const outcome: ResumeOutcome =
+			afterSeq === undefined
+				? { resumed: false, replayed: 0, streamSeq: live.stream.seq }
+				: live.stream.resume(ws, afterSeq);
+		ws.send(JSON.stringify({ type: "ready", ...outcome }));
+		live.stream.sockets.add(ws);
 		live.idleSince = null;
 		return true;
 	}
@@ -144,9 +157,9 @@ export class LiveSessionRegistry {
 		if (ws.data.kind !== "live") return;
 		const live = this.#sessions.get(id);
 		if (!live) return;
-		live.sockets.delete(ws);
+		live.stream.sockets.delete(ws);
 		// Sockets are subscribers, not owners; mark idle when the last one leaves.
-		if (live.sockets.size === 0) live.idleSince = Date.now();
+		if (live.stream.sockets.size === 0) live.idleSince = Date.now();
 	}
 
 	/**
