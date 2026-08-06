@@ -235,7 +235,7 @@ describe("subagent runtime model resolution", () => {
 		const fast = model("fast", "hy3");
 		const slow = model("slow", "opus");
 		let childFallbackChains: Record<string, string[]> | undefined;
-		let childModelRole: string | undefined;
+		let childModelRole: string | string[] | undefined;
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 			if (!options) throw new Error("Expected createAgentSession options");
 			childFallbackChains = options.settings?.get("retry.fallbackChains") as Record<string, string[]> | undefined;
