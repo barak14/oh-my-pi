@@ -151,14 +151,32 @@ export function limitDiagnosticMessages(messages: string[]): string[] {
 	return messages.slice(0, DIAGNOSTIC_MESSAGE_LIMIT);
 }
 
+/**
+ * TS codes that only fire because the file sits outside any project — no
+ * tsconfig, so no `module`/`target`/`types` and no node_modules to resolve
+ * against. Suppressed for orphan files only (see
+ * {@link filterOrphanProjectDiagnostics}); inside a project every one of these
+ * is a real finding and renders verbatim.
+ *
+ * Codes come in pairs — "install the types" and "…and add them to the `types`
+ * field" — so a half-listed family leaks the other half (2867 was listed
+ * without 2868, which is what a `Bun.*` scratch script actually emits).
+ */
 const ORPHAN_TYPESCRIPT_PROJECT_DIAGNOSTIC_CODES: Record<number, true> = {
+	// top-level await with no module/target configured. Deliberately NOT here:
+	// 1308 ("only allowed within async functions") and 2311 ("Cannot find name
+	// 'await'") — those describe the code, not the missing config, and a scratch
+	// file that hits them is genuinely broken.
 	1375: true,
 	1378: true,
+	// unresolved module specifiers
 	2307: true,
+	2792: true,
+	// missing ambient globals: node pair, then bun pair
 	2580: true,
 	2591: true,
-	2792: true,
 	2867: true,
+	2868: true,
 };
 
 function diagnosticCodeNumber(diagnostic: Diagnostic): number | null {

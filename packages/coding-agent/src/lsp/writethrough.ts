@@ -19,6 +19,7 @@ import {
 	INLINE_DIAGNOSTICS_WAIT_TIMEOUT_MS,
 	limitDiagnosticMessages,
 	type ServerVersionMap,
+	SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS,
 } from "./diagnostics";
 import { findTsJsImporters } from "./importer-scan";
 import type { PreEditBaseline } from "./new-only-filter";
@@ -86,9 +87,18 @@ type ResolvedWritethroughOptions = {
 	transformDiagnostics?: (absPath: string, result: FileDiagnosticsResult) => FileDiagnosticsResult;
 };
 
+/**
+ * Re-fetch the current diagnostic set for a previously deferred result.
+ * Captures the original fetch's servers and NEW-only baseline, but no version
+ * gates — it reports the currently settled truth, which is the point: a
+ * cross-file edit may have resolved diagnostics the frozen snapshot still
+ * shows. Resolves undefined on failure/cancellation.
+ */
+export type DeferredDiagnosticsRecheck = (signal?: AbortSignal) => Promise<FileDiagnosticsResult | undefined>;
+
 /** Per-file deferred LSP diagnostics wiring for {@link WritethroughCallback}. */
 export type WritethroughDeferredHandle = {
-	onDeferredDiagnostics: (diagnostics: FileDiagnosticsResult) => void;
+	onDeferredDiagnostics: (diagnostics: FileDiagnosticsResult, recheck: DeferredDiagnosticsRecheck) => void;
 	signal: AbortSignal;
 	finalize: (diagnostics: FileDiagnosticsResult | undefined) => void;
 };
@@ -235,6 +245,35 @@ function mergeDiagnostics(
 	};
 }
 
+/**
+ * Build the {@link DeferredDiagnosticsRecheck} closure handed to the deferred
+ * sink alongside a late result. Reuses the original fetch's server set and
+ * NEW-only baseline, but drops the version gates: the recheck wants the
+ * currently settled truth (waitForDiagnostics settle window / pull fallback),
+ * not proof of a fresher publish than the original edit.
+ */
+function makeDiagnosticsRecheck(
+	dst: string,
+	cwd: string,
+	servers: Array<[string, ServerConfig]>,
+	preEditBaseline: PreEditBaseline | undefined,
+): DeferredDiagnosticsRecheck {
+	return async signal => {
+		try {
+			const timeout = AbortSignal.timeout(10_000);
+			const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+			return await getDiagnosticsForFile(dst, cwd, servers, {
+				signal: combined,
+				preEditBaseline,
+				timeoutMs: SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS,
+			});
+		} catch {
+			// Cancelled or LSP gave up; the caller treats undefined as "no update".
+			return undefined;
+		}
+	};
+}
+
 async function scheduleDeferredDiagnosticsFetch(args: {
 	dst: string;
 	cwd: string;
@@ -243,7 +282,7 @@ async function scheduleDeferredDiagnosticsFetch(args: {
 	expectedDocumentVersions: ServerVersionMap | undefined;
 	preEditBaseline?: PreEditBaseline;
 	signal: AbortSignal;
-	callback: (diagnostics: FileDiagnosticsResult) => void;
+	callback: (diagnostics: FileDiagnosticsResult, recheck: DeferredDiagnosticsRecheck) => void;
 }): Promise<void> {
 	try {
 		const deferredTimeout = AbortSignal.timeout(25_000);
@@ -256,7 +295,7 @@ async function scheduleDeferredDiagnosticsFetch(args: {
 			timeoutMs: DEFERRED_DIAGNOSTICS_WAIT_TIMEOUT_MS,
 		});
 		if (args.signal.aborted || diagnostics === undefined) return;
-		args.callback(diagnostics);
+		args.callback(diagnostics, makeDiagnosticsRecheck(args.dst, args.cwd, args.servers, args.preEditBaseline));
 	} catch {
 		// Cancelled or LSP gave up; silently discard.
 	}
@@ -350,7 +389,10 @@ async function fetchDiagnosticsWithDeferral(args: {
 	expectedDocumentVersions: ServerVersionMap | undefined;
 	preEditBaseline?: PreEditBaseline;
 	transformDiagnostics?: ResolvedWritethroughOptions["transformDiagnostics"];
-	deferred?: { onDeferredDiagnostics: (diagnostics: FileDiagnosticsResult) => void; signal: AbortSignal };
+	deferred?: {
+		onDeferredDiagnostics: (diagnostics: FileDiagnosticsResult, recheck: DeferredDiagnosticsRecheck) => void;
+		signal: AbortSignal;
+	};
 	signal?: AbortSignal;
 }): Promise<FileDiagnosticsResult | undefined> {
 	const {
@@ -397,9 +439,10 @@ async function fetchDiagnosticsWithDeferral(args: {
 	}
 	// Slow server: deliver late via the deferred channel; nothing inline. The
 	// deferred sink (edit tool) applies its own dedup, so pass the raw result.
+	const recheck = makeDiagnosticsRecheck(dst, cwd, servers, preEditBaseline);
 	void fetchPromise
 		.then(diagnostics => {
-			if (diagnostics && !deferred.signal.aborted) deferred.onDeferredDiagnostics(diagnostics);
+			if (diagnostics && !deferred.signal.aborted) deferred.onDeferredDiagnostics(diagnostics, recheck);
 		})
 		.catch(() => {});
 	return undefined;
@@ -414,7 +457,7 @@ async function runLspWritethrough(
 	signal?: AbortSignal,
 	file?: BunFile,
 	deferred?: {
-		onDeferredDiagnostics: (diagnostics: FileDiagnosticsResult) => void;
+		onDeferredDiagnostics: (diagnostics: FileDiagnosticsResult, recheck: DeferredDiagnosticsRecheck) => void;
 		signal: AbortSignal;
 	},
 	runOptions?: RunLspWritethroughOptions,
