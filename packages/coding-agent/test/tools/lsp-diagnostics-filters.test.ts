@@ -59,6 +59,7 @@ function createClient(server: ServerConfig): LspClient {
 		requestId: 0,
 		diagnostics: new Map(),
 		diagnosticsVersion: 0,
+		diagnosticsEpoch: 0,
 		hasReceivedPushDiagnostics: true,
 		pullResultIds: new Map(),
 		openFiles: new Map(),
@@ -92,7 +93,7 @@ function installFileDiagnostics(diagnosticsForFile: (file: string) => Diagnostic
 		const uri = fileToUri(file);
 		mockClient.openFiles.set(uri, { version: 1, languageId: "csharp" });
 		mockClient.diagnosticsVersion += 1;
-		mockClient.diagnostics.set(uri, { diagnostics: diagnosticsForFile(file), version: 1 });
+		mockClient.diagnostics.set(uri, { diagnostics: diagnosticsForFile(file), version: 1, epoch: 0 });
 	});
 	return client;
 }
@@ -172,7 +173,7 @@ describe("diagnostics action filters", () => {
 		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: { csharp: server }, idleTimeoutMs: undefined });
 		vi.spyOn(lspClientModule, "getAllLspClients").mockReturnValue([client]);
 		vi.spyOn(lspClientModule, "pullWorkspaceDiagnostics").mockImplementation(async mockClient => {
-			mockClient.diagnostics.set(uri, { diagnostics: DIAGNOSTICS, version: null });
+			mockClient.diagnostics.set(uri, { diagnostics: DIAGNOSTICS, version: null, epoch: 0 });
 			return [uri];
 		});
 

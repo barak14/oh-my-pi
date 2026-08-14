@@ -61,6 +61,7 @@ function buildMockClient(): LspClient {
 		requestId: 0,
 		diagnostics: new Map(),
 		diagnosticsVersion: 0,
+		diagnosticsEpoch: 0,
 		hasReceivedPushDiagnostics: false,
 		pullResultIds: new Map(),
 		openFiles: new Map(),

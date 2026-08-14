@@ -263,6 +263,16 @@ export interface Diagnostic {
 export interface PublishedDiagnostics {
 	diagnostics: Diagnostic[];
 	version: number | null;
+	/**
+	 * {@link LspClient.diagnosticsEpoch} at the time this entry was stored. An
+	 * entry whose epoch trails the client's is *unvalidated*: the server has
+	 * since announced (`workspace/diagnostic/refresh`) that its analysis moved
+	 * under us, so this snapshot may describe a world that no longer exists.
+	 * Matters for `interFileDependencies` servers (rust-analyzer, Roslyn LS),
+	 * where a document's own version matching proves nothing about the files
+	 * its diagnostics actually depend on.
+	 */
+	epoch: number;
 }
 
 export interface PublishDiagnosticsParams {
@@ -670,6 +680,14 @@ export interface LspClient {
 	requestId: number;
 	diagnostics: Map<string, PublishedDiagnostics>;
 	diagnosticsVersion: number;
+	/**
+	 * Monotone counter bumped whenever the server tells us its diagnostic
+	 * results are invalid (`workspace/diagnostic/refresh`). Distinct from
+	 * {@link diagnosticsVersion}, which counts *arrivals* and is satisfied by a
+	 * publish for any unrelated URI; this counts *invalidations* and is the only
+	 * signal that a version-matched entry has gone bad through a sibling file.
+	 */
+	diagnosticsEpoch: number;
 	/** Dynamic capability registrations keyed by the server-provided registration ID. */
 	dynamicCapabilityRegistrations?: Map<string, string>;
 	/** True once the server has pushed any `textDocument/publishDiagnostics`.

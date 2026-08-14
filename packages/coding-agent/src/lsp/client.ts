@@ -234,6 +234,12 @@ const CLIENT_CAPABILITIES = {
 		},
 		configuration: true,
 		workspaceFolders: true,
+		// Required for servers to send `workspace/diagnostic/refresh`. Without it
+		// an `interFileDependencies` server (rust-analyzer) silently drops the
+		// only notification that a sibling file invalidated our cached results.
+		diagnostics: {
+			refreshSupport: true,
+		},
 		symbol: {
 			dynamicRegistration: false,
 			symbolKind: {
@@ -422,6 +428,7 @@ async function startMessageReader(client: LspClient): Promise<void> {
 								client.diagnostics.set(params.uri, {
 									diagnostics: params.diagnostics,
 									version: params.version ?? null,
+									epoch: client.diagnosticsEpoch,
 								});
 								client.diagnosticsVersion += 1;
 								client.hasReceivedPushDiagnostics = true;
@@ -750,17 +757,30 @@ async function handleServerRequest(client: LspClient, message: LspJsonRpcRequest
 		await sendResponse(client, message.id, { success: false }, message.method);
 		return;
 	}
+	if (message.method === "workspace/diagnostic/refresh") {
+		// The one refresh that carries state we cache. An `interFileDependencies`
+		// server sends this when a change elsewhere invalidated results it already
+		// gave us — the only notice that a version-matched entry has gone bad
+		// through a sibling file.
+		//
+		// Bump the epoch rather than clearing the store: an empty map reads as
+		// "clean", which is a worse lie than a stale entry. Cached entries survive
+		// as evidence and are re-validated (or replaced) by the next pull.
+		client.diagnosticsEpoch += 1;
+		await sendResponse(client, message.id, null, message.method);
+		return;
+	}
 	if (
 		message.method === "workspace/semanticTokens/refresh" ||
 		message.method === "workspace/inlayHint/refresh" ||
 		message.method === "workspace/codeLens/refresh" ||
 		message.method === "workspace/codeAction/refresh" ||
 		message.method === "workspace/inlineValue/refresh" ||
-		message.method === "workspace/foldingRange/refresh" ||
-		message.method === "workspace/diagnostic/refresh"
+		message.method === "workspace/foldingRange/refresh"
 	) {
-		// Void acknowledgement per spec; servers that stall waiting for a reply
-		// (same failure mode as the dynamic-registration hang in #3029) move on.
+		// Nothing cached behind these: void acknowledgement per spec; servers that
+		// stall waiting for a reply (same failure mode as the dynamic-registration
+		// hang in #3029) move on.
 		await sendResponse(client, message.id, null, message.method);
 		return;
 	}
@@ -1031,6 +1051,7 @@ export async function getOrCreateClient(
 			requestId: 0,
 			diagnostics: new EquivalentUriMap(),
 			diagnosticsVersion: 0,
+			diagnosticsEpoch: 0,
 			dynamicCapabilityRegistrations: new Map(),
 			hasReceivedPushDiagnostics: false,
 			pullResultIds: new Map(),
@@ -1398,17 +1419,27 @@ export async function pullDocumentDiagnostics(
 		if (report.resultId) client.pullResultIds.set(uri, report.resultId);
 		const documentVersion = client.openFiles.get(uri)?.version ?? null;
 		if (report.kind === "unchanged") {
-			// Server re-validated against current content: current set is fresh.
+			// Server re-validated against current content: current set is fresh,
+			// so it re-enters the current epoch even though the items are reused.
 			const stored = client.diagnostics.get(uri);
 			if (stored) {
 				stored.version = documentVersion;
+				stored.epoch = client.diagnosticsEpoch;
 			} else {
-				client.diagnostics.set(uri, { diagnostics: [], version: documentVersion });
+				client.diagnostics.set(uri, {
+					diagnostics: [],
+					version: documentVersion,
+					epoch: client.diagnosticsEpoch,
+				});
 			}
 			client.diagnosticsVersion += 1;
 			return true;
 		}
-		client.diagnostics.set(uri, { diagnostics: report.items ?? [], version: documentVersion });
+		client.diagnostics.set(uri, {
+			diagnostics: report.items ?? [],
+			version: documentVersion,
+			epoch: client.diagnosticsEpoch,
+		});
 		client.diagnosticsVersion += 1;
 		return true;
 	} catch (err) {
@@ -1450,10 +1481,19 @@ export async function pullWorkspaceDiagnostics(
 			if (!item?.uri) continue;
 			if (item.resultId) client.pullResultIds.set(item.uri, item.resultId);
 			if (item.kind === "unchanged") {
-				if (client.diagnostics.has(item.uri)) touched.push(item.uri);
+				const stored = client.diagnostics.get(item.uri);
+				if (stored) {
+					// Server-validated as still current: re-enter the live epoch.
+					stored.epoch = client.diagnosticsEpoch;
+					touched.push(item.uri);
+				}
 				continue;
 			}
-			client.diagnostics.set(item.uri, { diagnostics: item.items ?? [], version: item.version ?? null });
+			client.diagnostics.set(item.uri, {
+				diagnostics: item.items ?? [],
+				version: item.version ?? null,
+				epoch: client.diagnosticsEpoch,
+			});
 			touched.push(item.uri);
 		}
 		client.diagnosticsVersion += 1;

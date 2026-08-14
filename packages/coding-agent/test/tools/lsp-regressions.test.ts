@@ -637,6 +637,57 @@ describe("lsp regressions", () => {
 		}
 	});
 
+	it("disowns cached diagnostics on workspace/diagnostic/refresh without reporting them clean", async () => {
+		const tempDir = TempDir.createSync("@omp-lsp-diagnostic-refresh-");
+		try {
+			const targetFile = path.join(tempDir.path(), "dependent.ts");
+			await Bun.write(targetFile, "export const value = 1;\n");
+			const targetUri = fileToUri(targetFile);
+			const staleDiagnostic: Diagnostic = {
+				message: "no field `subscription` on Snapshot",
+				severity: 1,
+				range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+			};
+
+			const server = installFakeLsp((message, srv) => {
+				if (message.method === "initialize") {
+					srv.send({ jsonrpc: "2.0", id: message.id, result: { capabilities: { diagnosticProvider: true } } });
+				} else if (message.method === "textDocument/didOpen") {
+					// Analysis computed against the dependency's pre-fix content.
+					srv.send({
+						jsonrpc: "2.0",
+						method: "textDocument/publishDiagnostics",
+						params: { uri: targetUri, version: 1, diagnostics: [staleDiagnostic] },
+					});
+					// A sibling file changed. rust-analyzer sends exactly this and then
+					// never re-publishes for the dependent document.
+					srv.send({ jsonrpc: "2.0", id: 9300, method: "workspace/diagnostic/refresh" });
+				} else if (message.method === "shutdown") {
+					srv.send({ jsonrpc: "2.0", id: message.id, result: null });
+				} else if (message.method === "exit") {
+					srv.exit(0);
+				}
+			});
+
+			const config: ServerConfig = { command: "fake-lsp", fileTypes: ["ts"], rootMarkers: [] };
+			const client = await lspClient.getOrCreateClient(config, tempDir.path(), 1_000);
+			await lspClient.ensureFileOpen(client, targetFile);
+			const ack = await server.waitFor(message => message.id === 9300 && message.method === undefined);
+
+			// The spec requires a void ack; a server that blocks on it wedges (#3029).
+			expect(ack.error).toBeUndefined();
+			expect(ack.result).toBeNull();
+			// Disowned, so no reader may serve it as an answer...
+			expect(client.diagnostics.get(targetUri)?.epoch).not.toBe(client.diagnosticsEpoch);
+			// ...but still present. Clearing the store instead would make the next
+			// read report a clean file, which is a worse lie than a stale one.
+			expect(client.diagnostics.get(targetUri)?.diagnostics).toEqual([staleDiagnostic]);
+		} finally {
+			await lspClient.shutdownAll();
+			tempDir.removeSync();
+		}
+	});
+
 	it("sends initial workspace configuration after initialized before semantic requests (#5276)", async () => {
 		const tempDir = TempDir.createSync("@omp-lsp-initial-config-");
 		let receivedInitialConfiguration = false;
@@ -1609,8 +1660,9 @@ describe("lsp regressions", () => {
 					},
 				} as unknown as LspClient["proc"],
 				requestId: 0,
-				diagnostics: new Map([[targetUri, { diagnostics: [staleDiagnostic], version: null }]]),
+				diagnostics: new Map([[targetUri, { diagnostics: [staleDiagnostic], version: null, epoch: 0 }]]),
 				diagnosticsVersion: 1,
+				diagnosticsEpoch: 0,
 				hasReceivedPushDiagnostics: false,
 				pullResultIds: new Map(),
 				openFiles: new Map([[targetUri, { version: 1, languageId: "typescript" }]]),
@@ -1633,7 +1685,7 @@ describe("lsp regressions", () => {
 			vi.spyOn(Bun, "sleep").mockImplementation(async () => {
 				poll++;
 				if (poll === 1) {
-					client.diagnostics.set(otherUri, { diagnostics: [otherDiagnostic], version: 1 });
+					client.diagnostics.set(otherUri, { diagnostics: [otherDiagnostic], version: 1, epoch: 0 });
 					client.diagnosticsVersion += 1;
 					return;
 				}
@@ -1641,6 +1693,7 @@ describe("lsp regressions", () => {
 					client.diagnostics.set(targetUri, {
 						diagnostics: [],
 						version: client.openFiles.get(targetUri)?.version ?? 2,
+						epoch: 0,
 					});
 					client.diagnosticsVersion += 1;
 					return;
@@ -2038,6 +2091,7 @@ describe("lsp regressions", () => {
 				requestId: 0,
 				diagnostics: new Map(),
 				diagnosticsVersion: 0,
+				diagnosticsEpoch: 0,
 				hasReceivedPushDiagnostics: false,
 				pullResultIds: new Map(),
 				openFiles: new Map(),
@@ -2149,6 +2203,7 @@ describe("lsp regressions", () => {
 				requestId: 0,
 				diagnostics: new Map(),
 				diagnosticsVersion: 0,
+				diagnosticsEpoch: 0,
 				hasReceivedPushDiagnostics: false,
 				pullResultIds: new Map(),
 				openFiles: new Map(),
@@ -2234,6 +2289,7 @@ describe("lsp regressions", () => {
 				requestId: 0,
 				diagnostics: new Map(),
 				diagnosticsVersion: 0,
+				diagnosticsEpoch: 0,
 				hasReceivedPushDiagnostics: false,
 				pullResultIds: new Map(),
 				openFiles: new Map(),
@@ -2309,6 +2365,7 @@ describe("lsp regressions", () => {
 				requestId: 0,
 				diagnostics: new Map(),
 				diagnosticsVersion: 0,
+				diagnosticsEpoch: 0,
 				hasReceivedPushDiagnostics: false,
 				pullResultIds: new Map(),
 				openFiles: new Map(),
@@ -2372,6 +2429,7 @@ describe("lsp regressions", () => {
 				requestId: 0,
 				diagnostics: new Map(),
 				diagnosticsVersion: 0,
+				diagnosticsEpoch: 0,
 				hasReceivedPushDiagnostics: false,
 				pullResultIds: new Map(),
 				openFiles: new Map(),
@@ -2435,6 +2493,7 @@ describe("lsp regressions", () => {
 				requestId: 0,
 				diagnostics: new Map(),
 				diagnosticsVersion: 0,
+				diagnosticsEpoch: 0,
 				hasReceivedPushDiagnostics: false,
 				pullResultIds: new Map(),
 				openFiles: new Map(),
@@ -2507,6 +2566,7 @@ describe("lsp regressions", () => {
 				requestId: 0,
 				diagnostics: new Map(),
 				diagnosticsVersion: 0,
+				diagnosticsEpoch: 0,
 				hasReceivedPushDiagnostics: false,
 				pullResultIds: new Map(),
 				openFiles: new Map(),
@@ -2579,6 +2639,7 @@ describe("lsp regressions", () => {
 				requestId: 0,
 				diagnostics: new Map(),
 				diagnosticsVersion: 0,
+				diagnosticsEpoch: 0,
 				hasReceivedPushDiagnostics: false,
 				pullResultIds: new Map(),
 				openFiles: new Map(),
@@ -2639,6 +2700,7 @@ describe("lsp regressions", () => {
 				requestId: 0,
 				diagnostics: new Map(),
 				diagnosticsVersion: 0,
+				diagnosticsEpoch: 0,
 				hasReceivedPushDiagnostics: false,
 				pullResultIds: new Map(),
 				openFiles: new Map(),
@@ -3444,6 +3506,7 @@ describe("lsp regressions", () => {
 			requestId: 0,
 			diagnostics: new Map(),
 			diagnosticsVersion: 0,
+			diagnosticsEpoch: 0,
 			hasReceivedPushDiagnostics: false,
 			pullResultIds: new Map(),
 			openFiles: new Map(),
@@ -3476,6 +3539,7 @@ describe("lsp regressions", () => {
 			requestId: 0,
 			diagnostics: new Map(),
 			diagnosticsVersion: 0,
+			diagnosticsEpoch: 0,
 			hasReceivedPushDiagnostics: false,
 			pullResultIds: new Map(),
 			openFiles: new Map(),
@@ -4103,6 +4167,7 @@ describe("lsp regressions", () => {
 				requestId: 0,
 				diagnostics: new Map(),
 				diagnosticsVersion: 0,
+				diagnosticsEpoch: 0,
 				hasReceivedPushDiagnostics: false,
 				pullResultIds: new Map(),
 				openFiles: new Map(),
@@ -4156,6 +4221,7 @@ describe("lsp regressions", () => {
 				requestId: 0,
 				diagnostics: new Map(),
 				diagnosticsVersion: 0,
+				diagnosticsEpoch: 0,
 				hasReceivedPushDiagnostics: false,
 				pullResultIds: new Map(),
 				openFiles: new Map(),

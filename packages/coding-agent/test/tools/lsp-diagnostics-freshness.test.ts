@@ -9,6 +9,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
+import { waitForDiagnostics } from "@oh-my-pi/pi-coding-agent/lsp/diagnostics";
 import type { Diagnostic, LinterClient, LspClient, ServerConfig } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { EquivalentUriMap, fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/utils";
 import type { DeferredDiagnosticsEntry, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -54,6 +55,7 @@ function createClient(cwd: string, config: ServerConfig): LspClient {
 		requestId: 0,
 		diagnostics: new EquivalentUriMap(),
 		diagnosticsVersion: 0,
+		diagnosticsEpoch: 0,
 		hasReceivedPushDiagnostics: false,
 		pullResultIds: new Map(),
 		openFiles: new Map(),
@@ -70,7 +72,7 @@ function createClient(cwd: string, config: ServerConfig): LspClient {
 }
 
 function publishDiagnostics(client: LspClient, uri: string, diagnostics: Diagnostic[], version: number | null): void {
-	client.diagnostics.set(uri, { diagnostics, version });
+	client.diagnostics.set(uri, { diagnostics, version, epoch: 0 });
 	client.diagnosticsVersion += 1;
 }
 
@@ -539,6 +541,64 @@ describe("LSP diagnostics freshness", () => {
 		expect(onDeferredDiagnostics).not.toHaveBeenCalled();
 	});
 
+	// A server with `interFileDependencies` (rust-analyzer, Roslyn LS) can
+	// invalidate this file's diagnostics through an edit to a file it depends on.
+	// The document version still matches, so every version-based freshness check
+	// passes while the cached result describes a world that no longer exists.
+	// Verified against real rust-analyzer: after a sibling crate gains the missing
+	// field it emits `workspace/diagnostic/refresh` and never re-publishes, so the
+	// push cache keeps reporting E0560 until something re-pulls.
+	describe("cross-file invalidation", () => {
+		function stalePullSetup() {
+			const filePath = path.join(tempDir.path(), "dependent.ts");
+			const uri = fileToUri(filePath);
+			const client = createClient(tempDir.path(), TEST_SERVER);
+			client.serverCapabilities = { diagnosticProvider: true };
+			client.hasReceivedPushDiagnostics = true;
+			client.openFiles.set(uri, { version: 4, languageId: "typescript" });
+			// Cached push snapshot whose version matches the open document exactly.
+			client.diagnostics.set(uri, {
+				diagnostics: [createDiagnostic("no field `subscription` on Snapshot")],
+				version: 4,
+				epoch: client.diagnosticsEpoch,
+			});
+			const pull = vi.spyOn(lspClient, "sendRequest").mockResolvedValue({ kind: "full", items: [] });
+			return { client, uri, pull };
+		}
+
+		it("serves the version-matched cache without a round-trip while the server still owns it", async () => {
+			const { client, uri, pull } = stalePullSetup();
+
+			const diagnostics = await waitForDiagnostics(client, uri, { expectedDocumentVersion: 4, timeoutMs: 1000 });
+
+			expect(diagnostics.map(d => d.message)).toEqual(["no field `subscription` on Snapshot"]);
+			expect(pull).not.toHaveBeenCalled();
+		});
+
+		it("re-pulls instead of serving a version-matched entry the server disowned", async () => {
+			const { client, uri, pull } = stalePullSetup();
+			// What `workspace/diagnostic/refresh` does to the client.
+			client.diagnosticsEpoch += 1;
+
+			const diagnostics = await waitForDiagnostics(client, uri, { expectedDocumentVersion: 4, timeoutMs: 1000 });
+
+			expect(diagnostics).toEqual([]);
+			expect(pull).toHaveBeenCalled();
+		});
+
+		it("re-pulls for a caller that holds no freshness proof of its own", async () => {
+			const { client, uri, pull } = stalePullSetup();
+
+			// No `expectedDocumentVersion`: an explicit read of a file this session
+			// never edited. `minVersion` is satisfiable by a publish for any other
+			// URI, so without this the settle window hands back the stale entry.
+			const diagnostics = await waitForDiagnostics(client, uri, { requireValidation: true, timeoutMs: 1000 });
+
+			expect(diagnostics).toEqual([]);
+			expect(pull).toHaveBeenCalled();
+		});
+	});
+
 	it("returns promptly and delivers diagnostics via the deferred channel when the server is slow", async () => {
 		const filePath = path.join(tempDir.path(), "example.ts");
 		const uri = fileToUri(filePath);
@@ -780,6 +840,7 @@ describe("LSP diagnostics freshness", () => {
 				syntaxDiagnostic.code = 1005;
 				mockClient.diagnostics.set(uri, {
 					version: 1,
+					epoch: 0,
 					diagnostics: [
 						moduleDiagnostic,
 						bunDiagnostic,

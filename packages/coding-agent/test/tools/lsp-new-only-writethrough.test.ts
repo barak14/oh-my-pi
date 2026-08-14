@@ -42,6 +42,7 @@ function createClient(cwd: string, config: ServerConfig): LspClient {
 		requestId: 0,
 		diagnostics: new Map(),
 		diagnosticsVersion: 0,
+		diagnosticsEpoch: 0,
 		hasReceivedPushDiagnostics: false,
 		pullResultIds: new Map(),
 		openFiles: new Map(),
@@ -57,7 +58,7 @@ function createClient(cwd: string, config: ServerConfig): LspClient {
 }
 
 function publishDiagnostics(client: LspClient, uri: string, diagnostics: Diagnostic[], version: number | null): void {
-	client.diagnostics.set(uri, { diagnostics, version });
+	client.diagnostics.set(uri, { diagnostics, version, epoch: 0 });
 	client.diagnosticsVersion += 1;
 }
 

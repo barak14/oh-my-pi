@@ -465,11 +465,16 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						const minVersion = client.diagnosticsVersion;
 						await refreshFile(client, resolved, signal);
 						const expectedDocumentVersion = client.openFiles.get(uri)?.version;
+						// Explicit read: the agent is asking *because* it does not know
+						// the state, and `refreshFile` above is a no-op when this file's
+						// bytes are unchanged — so nothing here proves the cached entry
+						// survived edits to the files it depends on. Pay one round-trip.
 						const diagnostics = await waitForDiagnostics(client, uri, {
 							timeoutMs: diagnosticsWaitTimeoutMs,
 							signal,
 							minVersion,
 							expectedDocumentVersion,
+							requireValidation: true,
 						});
 						allDiagnostics.push(...diagnostics);
 						succeededServers++;

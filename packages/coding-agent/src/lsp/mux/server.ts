@@ -537,7 +537,12 @@ export class LspMuxServer {
 		if (
 			message.method === "client/registerCapability" ||
 			message.method === "client/unregisterCapability" ||
-			message.method === "window/workDoneProgress/create"
+			message.method === "window/workDoneProgress/create" ||
+			// Cache invalidation, not a client-side effect: every attached omp
+			// holds its own diagnostics store keyed off this signal, so routing it
+			// to the focus session alone leaves every other agent trusting results
+			// the server just disowned. Ack once, fan out to all.
+			message.method === "workspace/diagnostic/refresh"
 		) {
 			if (message.method === "client/registerCapability" && isRecord(message.params)) {
 				const registrations = message.params.registrations;

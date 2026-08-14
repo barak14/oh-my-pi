@@ -269,6 +269,23 @@ interface WaitForDiagnosticsOptions {
 	 * publish be superseded by the fresh one.
 	 */
 	settleMs?: number;
+	/**
+	 * Treat an unvalidated cache entry as no answer at all.
+	 *
+	 * The default accept path proves freshness two ways, and both are proofs
+	 * about *this* document: `minVersion` (a publish arrived since we asked) and
+	 * `expectedDocumentVersion` (the server echoed our exact content version).
+	 * Neither survives an `interFileDependencies` server, where a sibling file's
+	 * edit changes this file's diagnostics without touching its version — and
+	 * `client.diagnosticsVersion` is client-global, so a publish for an unrelated
+	 * URI satisfies `minVersion` on its own.
+	 *
+	 * Callers holding no proof of their own (an explicit read of a file this
+	 * session never edited) set this to force one round-trip against the server
+	 * before trusting the store. Costs one `textDocument/diagnostic`, answered
+	 * cheaply with `kind: "unchanged"` when nothing actually moved.
+	 */
+	requireValidation?: boolean;
 }
 
 export async function waitForDiagnostics(
@@ -276,19 +293,29 @@ export async function waitForDiagnostics(
 	uri: string,
 	options: WaitForDiagnosticsOptions = {},
 ): Promise<Diagnostic[]> {
-	const { timeoutMs = 3000, signal, minVersion, expectedDocumentVersion, settleMs = DIAGNOSTICS_SETTLE_MS } = options;
+	const {
+		timeoutMs = 3000,
+		signal,
+		minVersion,
+		expectedDocumentVersion,
+		settleMs = DIAGNOSTICS_SETTLE_MS,
+		requireValidation = false,
+	} = options;
 	const start = Date.now();
 	const deadline = start + timeoutMs;
 	let settledRef: PublishedDiagnostics | undefined;
 	let settledAt = 0;
-	// Pull-model servers (Roslyn LS) never push — pull eagerly; the pull may
-	// outlast a short wait budget, which is deliberate (correctness over
-	// latency: without it a pull-only server yields permanently-empty
-	// diagnostics). Servers advertising both keep push as the trigger: a
-	// single fallback pull fires only if no push lands within the window.
 	const canPull = supportsDocumentDiagnostics(client);
 	let pulled = false;
-	if (canPull && !client.hasReceivedPushDiagnostics) {
+	// Pull eagerly when the store cannot answer for itself:
+	//  - pull-model servers (Roslyn LS) never push, so waiting yields nothing;
+	//  - the server disowned its results via `workspace/diagnostic/refresh`, so
+	//    whatever is cached predates an invalidation it told us about;
+	//  - the caller holds no freshness proof (see `requireValidation`).
+	// Otherwise push stays the trigger and one fallback pull validates silence.
+	const cached = client.diagnostics.get(uri);
+	const staleEpoch = cached !== undefined && cached.epoch !== client.diagnosticsEpoch;
+	if (canPull && (!client.hasReceivedPushDiagnostics || staleEpoch || requireValidation)) {
 		pulled = true;
 		await pullDocumentDiagnostics(client, uri, signal, Math.min(Math.max(timeoutMs, 3_000), 10_000));
 	}
@@ -296,7 +323,11 @@ export async function waitForDiagnostics(
 		throwIfAborted(signal);
 		const versionOk = minVersion === undefined || client.diagnosticsVersion > minVersion;
 		const published = client.diagnostics.get(uri);
-		if (published && versionOk) {
+		// An entry the server has since disowned is not an answer, however well
+		// its document version matches — the version describes this file, the
+		// invalidation came from another one.
+		const epochOk = published !== undefined && published.epoch === client.diagnosticsEpoch;
+		if (published && versionOk && epochOk) {
 			// Server honored our exact document version → authoritative, accept now.
 			if (expectedDocumentVersion !== undefined && published.version === expectedDocumentVersion) {
 				return published.diagnostics;
