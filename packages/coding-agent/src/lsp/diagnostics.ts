@@ -204,6 +204,44 @@ function filterOrphanProjectDiagnostics(
 	return diagnostics.filter(diagnostic => !isTypeScriptProjectDiagnostic(serverName, diagnostic));
 }
 
+/**
+ * rust-analyzer's `unlinked-file`: a `.rs` file that no `mod` declaration
+ * reaches. Fires on every newly created Rust module, since the declaration
+ * lands in a separate follow-up edit to a different file.
+ *
+ * Matched on `code`, never on message text — the wording differs across
+ * rust-analyzer builds ("This file is not included in any crates" vs "...not
+ * included anywhere in the module tree") while the code is stable.
+ */
+const UNLINKED_FILE_DIAGNOSTIC_CODE = "unlinked-file";
+
+/**
+ * Rewrite `unlinked-file` into one actionable line.
+ *
+ * Not suppressed, despite reading like noise on a file the agent just created:
+ * rust-analyzer emits NO other diagnostics for an unlinked file — it never
+ * type-checks it — so dropping this leaves the write reporting a bare `OK` for
+ * a file nothing validated. Only `messages` reach the model, so the
+ * consequence has to live in the message itself.
+ *
+ * What is dropped is the boilerplate: two sentences of prose plus advice to
+ * edit `rust-analyzer.diagnostics.disabled`, replaced by the `mod` line that
+ * actually fixes it (`foo/mod.rs` is declared as `mod foo;`, not `mod mod;`).
+ */
+export function rewriteUnlinkedFileDiagnostics(absolutePath: string, diagnostics: Diagnostic[]): Diagnostic[] {
+	if (!diagnostics.some(d => d.code === UNLINKED_FILE_DIAGNOSTIC_CODE)) return diagnostics;
+	const parsed = path.parse(absolutePath);
+	const modName = parsed.name === "mod" ? path.basename(parsed.dir) : parsed.name;
+	return diagnostics.map(d =>
+		d.code === UNLINKED_FILE_DIAGNOSTIC_CODE
+			? {
+					...d,
+					message: `Not in the module tree yet, so rust-analyzer does not analyze this file (no type errors will be reported for it): add \`mod ${modName};\` to the parent module.`,
+				}
+			: d,
+	);
+}
+
 const LOCATION_CONTEXT_LINES = 1;
 export const REFERENCE_CONTEXT_LIMIT = 50;
 /** Breadth gates for the `Next: lsp graph(...)` trailer on wide references results. */
@@ -571,7 +609,13 @@ export async function capturePreEditDiagnostics(
 			const client = await getOrCreateClient(serverConfig, cwd);
 			const published = client.diagnostics.get(uri);
 			if (published && published.diagnostics.length > 0) {
-				baseline.set(serverName, buildPerServerPreEditIndex(published.diagnostics));
+				// Same rewrite the post-edit set gets: the baseline keys on
+				// `(code, normalizedMessage)`, so indexing the raw message here
+				// would stop matching and re-report the note on every later edit.
+				baseline.set(
+					serverName,
+					buildPerServerPreEditIndex(rewriteUnlinkedFileDiagnostics(absolutePath, published.diagnostics)),
+				);
 			}
 		}),
 	);
@@ -654,7 +698,10 @@ export async function getDiagnosticsForFile(
 			const { serverName, serverConfig, diagnostics } = result.value;
 			serverNames.push(serverName);
 			if (result.value.indexing) indexingServers.push(serverName);
-			const filtered = filterOrphanProjectDiagnostics(absolutePath, serverName, serverConfig, diagnostics);
+			const filtered = rewriteUnlinkedFileDiagnostics(
+				absolutePath,
+				filterOrphanProjectDiagnostics(absolutePath, serverName, serverConfig, diagnostics),
+			);
 			if (preEditBaseline) {
 				const { kept, suppressed } = subtractPreEditForServer(filtered, preEditBaseline.get(serverName));
 				totalSuppressed += suppressed;
