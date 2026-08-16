@@ -244,7 +244,7 @@ describe("structured subagent primitive", () => {
 		await fs.rm(evalLabeled.artifactsDir, { recursive: true, force: true });
 	});
 
-	it("derives modelRole from the raw selector source in request, override, definition order", async () => {
+	it("derives modelRole from the raw selector source in override, request, definition order", async () => {
 		const customAgent = { ...AGENT, model: ["@definition"] };
 		mockDiscovery(customAgent);
 		const roleSession = session({
@@ -256,11 +256,23 @@ describe("structured subagent primitive", () => {
 		});
 		roleSession.settings.override("task.agentModelOverrides", { worker: "@override" });
 
-		const requestPolicy = await resolveEffectiveSubagentPolicy(request({ session: roleSession, model: "@request" }));
-		expect(requestPolicy.modelRole).toBe("request");
+		// The operator pin refuses a caller selector rather than yielding to it.
+		const pinnedPolicy = await resolveEffectiveSubagentPolicy(request({ session: roleSession, model: "@request" }));
+		expect(pinnedPolicy.modelRole).toBe("override");
 
 		const overridePolicy = await resolveEffectiveSubagentPolicy(request({ session: roleSession }));
 		expect(overridePolicy.modelRole).toBe("override");
+
+		const unpinnedSession = session({
+			modelRoles: {
+				request: "openai/gpt-4o",
+				definition: "openai/gpt-4o",
+			},
+		});
+		const requestPolicy = await resolveEffectiveSubagentPolicy(
+			request({ session: unpinnedSession, model: "@request" }),
+		);
+		expect(requestPolicy.modelRole).toBe("request");
 
 		const concreteOverrideSession = session({
 			modelRoles: {

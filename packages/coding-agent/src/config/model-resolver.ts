@@ -1134,8 +1134,9 @@ export function resolveConfiguredModelPatterns(
 	});
 }
 export interface AgentModelPatternResolutionOptions {
-	/** Highest-priority request selector, when supplied by a caller. */
+	/** Caller-supplied spawn selector (task tool `model`), below the operator pin. */
 	requestModel?: string | string[];
+	/** Operator pin from `task.agentModelOverrides[agent]`; outranks {@link requestModel}. */
 	settingsOverride?: string | string[];
 	agentModel?: string | string[];
 	settings?: Settings;
@@ -1148,19 +1149,30 @@ interface EffectiveAgentModelSelection {
 	patterns: string[];
 }
 
+/**
+ * Resolution order: operator pin, caller request, agent definition, inherited
+ * session model.
+ *
+ * The pin outranks the caller because `task.agentModelOverrides` is operator
+ * policy and `requestModel` is a spawning model's guess — the same asymmetry
+ * `task.maxEffort` already applies to the per-spawn effort hint. Without it a
+ * caller passing `model: "@slow"` silently re-tiers a cheap read-only agent
+ * (e.g. `scout`, whose definition pins `@smol`) onto the reasoning role, and
+ * no setting can prevent it.
+ */
 function resolveEffectiveAgentModelSelection(
 	options: AgentModelPatternResolutionOptions,
 ): EffectiveAgentModelSelection {
 	const { requestModel, settingsOverride, agentModel, settings, activeModelPattern, fallbackModelPattern } = options;
 
-	const requestPatterns = resolveConfiguredModelPatterns(requestModel, settings);
-	if (requestPatterns.length > 0) {
-		return { source: requestModel, patterns: requestPatterns };
-	}
-
 	const overridePatterns = resolveConfiguredModelPatterns(settingsOverride, settings);
 	if (overridePatterns.length > 0) {
 		return { source: settingsOverride, patterns: overridePatterns };
+	}
+
+	const requestPatterns = resolveConfiguredModelPatterns(requestModel, settings);
+	if (requestPatterns.length > 0) {
+		return { source: requestModel, patterns: requestPatterns };
 	}
 
 	const normalizedAgentPatterns = normalizeModelPatternList(agentModel);

@@ -32,7 +32,7 @@ Agents marked BLOCKING run inline — results return in this call; non-blocking 
 {{/if}}
   - `outputSchema`: Invocation-specific JSON Schema. Overrides the selected agent and parent-session schemas.
   - `schemaMode`: `"permissive"` (default) accepts a retry-exhausted invalid result with a warning; `"strict"` fails it.
-  - `model`: Optional model or role alias (e.g. `"@smol"`, `"@slow"`, `provider/model-id`) overriding this item's agent default.
+  - `model`: Optional model or role alias (e.g. `"@smol"`, `"@slow"`, `provider/model-id`) overriding this item's agent default. An operator pin for that agent wins over it, so a specialist may run on its pinned model regardless.
 {{#if isolationEnabled}}
 {{#if applyIsolatedChanges}}
   - `isolated`: Run in a dedicated worktree; successful changes are automatically applied to the parent checkout.
@@ -50,7 +50,7 @@ Agents marked BLOCKING run inline — results return in this call; non-blocking 
 {{/if}}
 - `outputSchema`: Invocation-specific JSON Schema. Overrides the selected agent and parent-session schemas.
 - `schemaMode`: `"permissive"` (default) accepts a retry-exhausted invalid result with a warning; `"strict"` fails it.
-- `model`: Optional model or role alias (e.g. `"@smol"`, `"@slow"`, `provider/model-id`) overriding the agent's default.
+- `model`: Optional model or role alias (e.g. `"@smol"`, `"@slow"`, `provider/model-id`) overriding the agent's default. An operator pin for that agent wins over it, so a specialist may run on its pinned model regardless.
 {{#if isolationEnabled}}
 {{#if applyIsolatedChanges}}
 - `isolated`: Run in a dedicated worktree; successful changes are automatically applied to the parent checkout.

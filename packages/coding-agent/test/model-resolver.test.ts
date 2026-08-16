@@ -990,11 +990,47 @@ describe("resolveAgentModelPatterns", () => {
 		expect(
 			resolveAgentModelSelection({
 				requestModel: "openai/gpt-4o",
-				settingsOverride: "@override",
+				settingsOverride: "",
 				agentModel: ["@definition"],
 				settings,
 			}),
 		).toEqual({ patterns: ["openai/gpt-4o"], role: undefined });
+	});
+
+	test("operator pin outranks a caller spawn selector, keeping a cheap agent off the reasoning role", () => {
+		const settings = Settings.isolated({
+			modelRoles: {
+				smol: "anthropic/claude-haiku-4-5:low",
+				slow: "anthropic/claude-opus-5:high",
+			},
+		});
+
+		// No pin: the caller re-tiers scout's `@smol` definition onto `@slow`.
+		expect(resolveAgentModelSelection({ requestModel: "@slow", agentModel: "@smol", settings })).toEqual({
+			patterns: ["anthropic/claude-opus-5:high"],
+			role: "slow",
+		});
+
+		// Pinned: the same caller selector is refused and the pin's role rides
+		// into the child so its retry-fallback chain matches.
+		expect(
+			resolveAgentModelSelection({
+				requestModel: "@slow",
+				settingsOverride: "@smol",
+				agentModel: "@smol",
+				settings,
+			}),
+		).toEqual({ patterns: ["anthropic/claude-haiku-4-5:low"], role: "smol" });
+
+		// A concrete pin also wins, and carries no role identity.
+		expect(
+			resolveAgentModelSelection({
+				requestModel: "@slow",
+				settingsOverride: "anthropic/claude-sonnet-5",
+				agentModel: "@smol",
+				settings,
+			}),
+		).toEqual({ patterns: ["anthropic/claude-sonnet-5"], role: undefined });
 	});
 
 	test("falls back to the active session model when @task is unset", () => {
