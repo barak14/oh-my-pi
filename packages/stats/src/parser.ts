@@ -100,12 +100,37 @@ function isAccountChange(entry: SessionEntry): entry is SessionAccountChangeEntr
 	return entry.type === "account_change";
 }
 
+/**
+ * Latest resolved account per provider id.
+ *
+ * Attribution MUST be keyed by provider: a session that switches models mid-run
+ * (subagent handoff, fallback, user model switch) emits assistant messages for
+ * a provider whose `account_change` may not have been written yet. A single
+ * carry-forward slot stamped those messages with whatever account was recorded
+ * last — e.g. Anthropic turns wearing the ChatGPT account uuid, which surfaced
+ * as a phantom third account in the per-account dashboard rollup.
+ */
+type SessionAccountsByProvider = Map<string, SessionAccountInfo>;
+
 /** Normalize an account_change entry to the id/email we attribute forward, or undefined when it carries no usable id. */
 function accountInfoFromEntry(entry: SessionAccountChangeEntry): SessionAccountInfo | undefined {
 	const accountId = typeof entry.accountId === "string" && entry.accountId.length > 0 ? entry.accountId : undefined;
 	if (!accountId) return undefined;
 	const email = typeof entry.email === "string" && entry.email.length > 0 ? entry.email : undefined;
 	return { accountId, email };
+}
+
+/**
+ * Record an account_change against its provider. Entries without a usable
+ * provider are dropped rather than applied globally — an unattributed message
+ * (blank in per-account reporting) is the documented hide-unknown outcome,
+ * while a cross-provider guess corrupts per-account cost and token rollups.
+ */
+function applyAccountChange(accounts: SessionAccountsByProvider, entry: SessionAccountChangeEntry): void {
+	const provider = typeof entry.provider === "string" ? entry.provider.trim() : "";
+	if (!provider) return;
+	const info = accountInfoFromEntry(entry);
+	if (info) accounts.set(provider, info);
 }
 
 /**
@@ -177,7 +202,7 @@ function extractStats(
 	entry: SessionMessageEntry,
 	currentServiceTier: ServiceTierByFamily | undefined,
 	agentType: AgentType,
-	currentAccount: SessionAccountInfo | undefined,
+	accountsByProvider: SessionAccountsByProvider,
 ): MessageStats | null {
 	const msg = entry.message as AssistantMessage;
 	if (msg?.role !== "assistant") return null;
@@ -231,8 +256,9 @@ function extractStats(
 		errorMessage: msg.errorMessage ?? null,
 		usage,
 		agentType,
-		account: currentAccount?.accountId ?? null,
-		accountEmail: currentAccount?.email ?? null,
+		// Keyed by THIS message's provider, never the session's last-seen account.
+		account: accountsByProvider.get(msg.provider)?.accountId ?? null,
+		accountEmail: accountsByProvider.get(msg.provider)?.email ?? null,
 	};
 }
 
@@ -366,12 +392,13 @@ function scanLastServiceTier(bytes: Uint8Array): ServiceTierByFamily | undefined
 	return currentServiceTier;
 }
 
-function scanLastAccount(bytes: Uint8Array): SessionAccountInfo | undefined {
-	let currentAccount: SessionAccountInfo | undefined;
+/** Replay the already-synced prefix so an incremental resume keeps each provider's account. */
+function scanAccountsByProvider(bytes: Uint8Array): SessionAccountsByProvider {
+	const accounts: SessionAccountsByProvider = new Map();
 	visitSessionEntriesLenient(bytes, entry => {
-		if (isAccountChange(entry)) currentAccount = accountInfoFromEntry(entry);
+		if (isAccountChange(entry)) applyAccountChange(accounts, entry);
 	});
-	return currentAccount;
+	return accounts;
 }
 /**
  * Parse a session file and extract all assistant message stats.
@@ -419,10 +446,10 @@ export async function parseSessionFile(sessionPath: string, fromOffset = 0): Pro
 	const unprocessed = bytes.subarray(start);
 	const { entries, read } = parseSessionEntriesLenient(unprocessed);
 	let currentServiceTier: ServiceTierByFamily | undefined;
-	let currentAccount: SessionAccountInfo | undefined;
+	let accountsByProvider: SessionAccountsByProvider = new Map();
 	if (start > 0) {
 		currentServiceTier = scanLastServiceTier(bytes.subarray(0, start));
-		currentAccount = scanLastAccount(bytes.subarray(0, start));
+		accountsByProvider = scanAccountsByProvider(bytes.subarray(0, start));
 	}
 	for (const entry of entries) {
 		if (isServiceTierChange(entry)) {
@@ -430,7 +457,7 @@ export async function parseSessionFile(sessionPath: string, fromOffset = 0): Pro
 			continue;
 		}
 		if (isAccountChange(entry)) {
-			currentAccount = accountInfoFromEntry(entry);
+			applyAccountChange(accountsByProvider, entry);
 			continue;
 		}
 		if (isUserMessage(entry)) {
@@ -447,7 +474,7 @@ export async function parseSessionFile(sessionPath: string, fromOffset = 0): Pro
 			continue;
 		}
 		if (isAssistantMessage(entry)) {
-			const msgStats = extractStats(sessionPath, folder, entry, currentServiceTier, agentType, currentAccount);
+			const msgStats = extractStats(sessionPath, folder, entry, currentServiceTier, agentType, accountsByProvider);
 			if (msgStats) stats.push(msgStats);
 			toolCalls.push(...extractToolCalls(sessionPath, folder, entry, agentType));
 			// Link assistant's responding model back to the user message it answered.

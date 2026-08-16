@@ -18,16 +18,17 @@ const USAGE = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 1 },
 };
 
-function assistantEntry(id: string, timestamp: number): string {
+function assistantEntry(id: string, timestamp: number, provider = "anthropic"): string {
+	const codex = provider === "openai-codex";
 	return JSON.stringify({
 		type: "message",
 		id,
 		timestamp: new Date(timestamp).toISOString(),
 		message: {
 			role: "assistant",
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-fable-5",
+			api: codex ? "openai-codex-responses" : "anthropic-messages",
+			provider,
+			model: codex ? "gpt-5.6-sol" : "claude-fable-5",
 			content: [{ type: "text", text: "hi" }],
 			usage: USAGE,
 			timestamp,
@@ -80,6 +81,48 @@ describe("account attribution", () => {
 		expect(second.stats).toHaveLength(1);
 		// scanLastAccount recovers the pre-offset account so the appended turn stays attributed.
 		expect(second.stats[0]).toMatchObject({ entryId: "a1", account: "acct-1", accountEmail: "alice@example.com" });
+	});
+
+	// Regression: a session that switches provider mid-run (subagent handoff,
+	// model switch, fallback) used to stamp the previous provider's account onto
+	// the new provider's turns, surfacing as a phantom account in `byAccount` —
+	// one email listed under a provider it never served.
+	it("never attributes a provider's requests to another provider's account", async () => {
+		const file = await writeSession([
+			accountChangeEntry("c1", { provider: "openai-codex", accountId: "chatgpt-1", email: "dre@example.com" }),
+			assistantEntry("a0", 1752000000000, "openai-codex"),
+			// Model switched to Anthropic; no anthropic account_change was written.
+			assistantEntry("a1", 1752000001000, "anthropic"),
+			assistantEntry("a2", 1752000002000, "anthropic"),
+		]);
+
+		const result = await parseSessionFile(file);
+		const byId = new Map(result.stats.map(s => [s.entryId, s]));
+		expect(byId.get("a0")).toMatchObject({ account: "chatgpt-1", accountEmail: "dre@example.com" });
+		expect(byId.get("a1")).toMatchObject({ account: null, accountEmail: null });
+		expect(byId.get("a2")).toMatchObject({ account: null, accountEmail: null });
+	});
+
+	it("keeps a separate account per provider when both are known", async () => {
+		const file = await writeSession([
+			accountChangeEntry("c1", { provider: "openai-codex", accountId: "chatgpt-1", email: "dre@example.com" }),
+			accountChangeEntry("c2", { provider: "anthropic", accountId: "claude-1", email: "dre@example.com" }),
+			assistantEntry("a0", 1752000000000, "openai-codex"),
+			assistantEntry("a1", 1752000001000, "anthropic"),
+		]);
+
+		const first = await parseSessionFile(file);
+		expect(new Map(first.stats.map(s => [s.entryId, s.account]))).toEqual(
+			new Map([
+				["a0", "chatgpt-1"],
+				["a1", "claude-1"],
+			]),
+		);
+
+		// The pre-offset scan must recover BOTH providers, not just the last one.
+		await fs.appendFile(file, `${assistantEntry("a2", 1752000002000, "openai-codex")}\n`);
+		const second = await parseSessionFile(file, first.newOffset);
+		expect(second.stats[0]).toMatchObject({ entryId: "a2", account: "chatgpt-1", accountEmail: "dre@example.com" });
 	});
 });
 

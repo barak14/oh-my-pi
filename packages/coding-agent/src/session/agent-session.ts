@@ -631,8 +631,8 @@ export class AgentSession {
 	// Routing caches shared across the session.
 	#usageCache: UsageCache | undefined = undefined;
 	#localProbeCache: LocalProbeCache | undefined = undefined;
-	/** Key of the last `account_change` entry written, to suppress duplicate emits across turns. */
-	#lastEmittedAccountKey: string | undefined;
+	/** Last `account_change` identity written per provider, to suppress duplicate emits across turns. */
+	readonly #lastEmittedAccountKeys = new Map<string, string>();
 
 	#transformContext: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
 	#onPayload: SimpleStreamOptions["onPayload"] | undefined;
@@ -2569,21 +2569,27 @@ export class AgentSession {
 
 	/**
 	 * Record an `account_change` session entry when the resolved OAuth account
-	 * for the active provider differs from the last one recorded. Emitted at turn
-	 * start so the stats parser attributes subsequent assistant messages to the
-	 * right account. No entry is written when no account resolves (API-key
+	 * for `provider` differs from the last one recorded. Emitted at turn start so
+	 * the stats parser attributes subsequent assistant messages to the right
+	 * account, and again after each assistant turn with the provider that
+	 * actually served it — at `agent_start` the session model can still be the
+	 * previous turn's (a mid-run switch writes `model_change` after the run
+	 * begins), which recorded the outgoing provider's account against a run that
+	 * went elsewhere. No entry is written when no account resolves (API-key
 	 * providers, unresolved OAuth) — those requests stay account-less (blank) in
 	 * per-account reporting per the go-forward, hide-unknown rule.
 	 */
-	#recordAccountChangeIfChanged(): void {
-		const provider = this.state.model?.provider ?? this.model?.provider;
+	#recordAccountChangeIfChanged(providerOverride?: string): void {
+		const provider = providerOverride ?? this.state.model?.provider ?? this.model?.provider;
 		if (!provider) return;
 		const identity = this.#modelRegistry.authStorage.getOAuthAccountIdentity(provider, this.sessionId);
 		const accountId = identity?.accountId;
 		if (!accountId) return;
-		const key = `${provider}\0${accountId}\0${identity?.email ?? ""}\0${identity?.orgId ?? ""}`;
-		if (key === this.#lastEmittedAccountKey) return;
-		this.#lastEmittedAccountKey = key;
+		const key = `${accountId}\0${identity?.email ?? ""}\0${identity?.orgId ?? ""}`;
+		// Per provider: a session alternating between two providers must not
+		// re-emit an entry per turn just because the other provider spoke last.
+		if (key === this.#lastEmittedAccountKeys.get(provider)) return;
+		this.#lastEmittedAccountKeys.set(provider, key);
 		this.sessionManager.appendAccountChange({
 			provider,
 			accountId,
@@ -2860,6 +2866,11 @@ export class AgentSession {
 					this.sessionId,
 					assistantMsg.provider,
 				);
+				// Same ground truth for stats attribution: the turn-start emit runs
+				// before a mid-run model switch is committed to session state, so a
+				// provider that first speaks mid-session would otherwise have no
+				// `account_change` of its own.
+				this.#recordAccountChangeIfChanged(assistantMsg.provider);
 			}
 			if (event.message.role === "toolResult") {
 				const { toolName, toolCallId, isError, content } = event.message;

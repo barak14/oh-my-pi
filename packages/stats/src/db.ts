@@ -97,6 +97,7 @@ const BACKFILL_PENDING = "pending";
 const USER_MESSAGES_BACKFILL_KEY = "user_messages_v8";
 const USER_MESSAGE_LINKS_REPAIR_KEY = "user_message_links_v1";
 const PRIORITY_PREMIUM_REQUESTS_BACKFILL_KEY = "premium_requests_priority_v1";
+const ACCOUNT_ATTRIBUTION_REPAIR_KEY = "account_attribution_v1";
 const AGENT_TYPE_BACKFILL_KEY = "agent_type_v1";
 const FORK_DEDUPE_KEY = "fork_dedupe_v1";
 const TOOL_CALLS_BACKFILL_KEY = "tool_calls_v1";
@@ -254,6 +255,11 @@ export async function initDb(): Promise<Database> {
 		db.run("ALTER TABLE messages ADD COLUMN account_email TEXT");
 	}
 	db.run("CREATE INDEX IF NOT EXISTS idx_messages_timestamp_account ON messages(timestamp, account)");
+	// The cross-file fork guard probes (entry_id, timestamp) once per inserted
+	// row; UNIQUE(session_file, entry_id) cannot serve it (wrong leading column),
+	// so without these every sync degrades into a table scan per row.
+	db.run("CREATE INDEX IF NOT EXISTS idx_messages_entry_dedupe ON messages(entry_id, timestamp)");
+	db.run("CREATE INDEX IF NOT EXISTS idx_tool_calls_entry_dedupe ON tool_calls(entry_id, timestamp, tool_call_id)");
 	// Each behavior-metric bump invalidates previously-ingested rows. We detect
 	// the stale schema by column name and drop the table; `IF NOT EXISTS` above
 	// already produced the new schema, but we want a clean wipe + re-ingest.
@@ -309,10 +315,13 @@ export async function initDb(): Promise<Database> {
 			CREATE INDEX IF NOT EXISTS idx_user_messages_timestamp_model ON user_messages(timestamp, model, provider);
 		`);
 	}
+	// After any user_messages recreate above, so the wipe cannot drop it.
+	db.run("CREATE INDEX IF NOT EXISTS idx_user_messages_entry_dedupe ON user_messages(entry_id, timestamp)");
 	backfillUserMessages(db);
 	backfillToolCalls(db);
 	repairUserMessageLinks(db);
 	backfillPriorityPremiumRequests(db);
+	repairAccountAttribution(db);
 	backfillAgentType(db);
 	backfillMissingCatalogCosts(db);
 	backfillNoCacheInputCosts(db);
@@ -480,11 +489,22 @@ export function setFileOffset(sessionFile: string, offset: number, lastModified:
  * `provider`, token counts, and `responseId`. The `UNIQUE(session_file,
  * entry_id)` constraint alone keys each row by file, so without the guard
  * below the same provider request would land twice and inflate every
- * aggregate. The `WHERE NOT EXISTS` clause skips inserts whose
- * `(entry_id, timestamp)` already exists under a different `session_file` —
- * first-write-wins across the lineage. Same-file re-syncs still hit the
- * `ON CONFLICT(session_file, entry_id)` upsert below so historical
- * `premium_requests` fix-ups continue to work.
+ * aggregate.
+ *
+ * Which copy wins MUST NOT depend on sync order: files are listed from
+ * `readdir` and, above one worker, parsed concurrently, so the fork could be
+ * written first and take ownership of the parent's requests. The rule is
+ * therefore resolved in SQL against the stored rows — the lexicographically
+ * smallest `session_file` owns the entry. Session files are timestamp-named,
+ * so that is the file the entries were originally written to; a fork that got
+ * there first is superseded by the `DELETE` below.
+ *
+ * Same-file re-syncs still hit the `ON CONFLICT(session_file, entry_id)`
+ * upsert so historical `premium_requests` fix-ups continue to work, and so
+ * re-parsed account attribution overwrites rows ingested by an older parser —
+ * `premium_requests` stays monotonic via `MAX`, while `account`/`account_email`
+ * are authoritative from the parser (including back to NULL when a provider has
+ * no known account, which is how cross-provider mis-stamps are cleared).
  */
 export function insertMessageStats(stats: MessageStats[]): number {
 	if (!db || stats.length === 0) return 0;
@@ -499,18 +519,27 @@ export function insertMessageStats(stats: MessageStats[]): number {
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 		WHERE NOT EXISTS (
 			SELECT 1 FROM messages
-			WHERE entry_id = ? AND timestamp = ? AND session_file <> ?
+			WHERE entry_id = ? AND timestamp = ? AND session_file < ?
 		)
 		ON CONFLICT(session_file, entry_id) DO UPDATE SET
-			premium_requests = excluded.premium_requests
+			premium_requests = MAX(messages.premium_requests, excluded.premium_requests),
+			account = excluded.account,
+			account_email = excluded.account_email
 		WHERE messages.premium_requests < excluded.premium_requests
+			OR messages.account IS NOT excluded.account
+			OR messages.account_email IS NOT excluded.account_email
 	`);
+
+	// Drops a copy that a later-named file (a fork) claimed before this file was
+	// synced; no-op in the common case where this row is the only claimant.
+	const supersede = db.prepare("DELETE FROM messages WHERE entry_id = ? AND timestamp = ? AND session_file > ?");
 
 	let inserted = 0;
 	const insert = db.transaction(() => {
 		for (const s of stats) {
 			const cost = resolveStoredCost(s);
 			const noCacheInputCost = calculateNoCacheInputCost(s.provider, s.model, s.usage) ?? 0;
+			supersede.run(s.entryId, s.timestamp, s.sessionFile);
 			const result = stmt.run(
 				s.sessionFile,
 				s.entryId,
@@ -538,8 +567,8 @@ export function insertMessageStats(stats: MessageStats[]): number {
 				s.agentType,
 				s.account,
 				s.accountEmail,
-				// `WHERE NOT EXISTS` binds: skip when a different session_file
-				// already holds this (entry_id, timestamp).
+				// `WHERE NOT EXISTS` binds: skip when an earlier-named session_file
+				// already owns this (entry_id, timestamp).
 				s.entryId,
 				s.timestamp,
 				s.sessionFile,
@@ -1451,6 +1480,32 @@ function backfillPriorityPremiumRequests(database: Database): void {
 }
 
 /**
+ * One-shot wipe of `file_offsets` so the next sync re-parses every session and
+ * re-attributes `account`/`account_email` per provider.
+ *
+ * The parser used to carry a single account forward across a whole session, so
+ * any session that switched provider mid-run (subagent handoff, model switch,
+ * fallback) stamped the previous provider's account onto the new provider's
+ * requests — surfacing in the per-account dashboard as a phantom account: the
+ * same email appearing under a provider it never served. Re-parsing plus the
+ * account columns in the `insertMessageStats` upsert rewrites those rows in
+ * place; no row is deleted, so sessions whose JSONL has since been pruned keep
+ * their totals and merely lose the bogus label. Idempotent: gated by a
+ * sentinel row in `meta`.
+ */
+function repairAccountAttribution(database: Database): void {
+	const row = database.prepare("SELECT value FROM meta WHERE key = ?").get(ACCOUNT_ATTRIBUTION_REPAIR_KEY) as
+		| { value: string }
+		| undefined;
+	if (!shouldResetBackfill(row?.value)) return;
+
+	database.run("DELETE FROM file_offsets");
+	database
+		.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
+		.run(ACCOUNT_ATTRIBUTION_REPAIR_KEY, BACKFILL_PENDING);
+}
+
+/**
  * Settle every full-session backfill after a successful sync pass.
  */
 export function markSessionBackfillsComplete(): void {
@@ -1462,6 +1517,7 @@ export function markSessionBackfillsComplete(): void {
 			TOOL_CALLS_BACKFILL_KEY,
 			USER_MESSAGE_LINKS_REPAIR_KEY,
 			PRIORITY_PREMIUM_REQUESTS_BACKFILL_KEY,
+			ACCOUNT_ATTRIBUTION_REPAIR_KEY,
 		]) {
 			markComplete.run(key, BACKFILL_COMPLETE);
 		}
@@ -1471,9 +1527,11 @@ export function markSessionBackfillsComplete(): void {
 
 /**
  * Insert user-message stats. Idempotent via UNIQUE(session_file, entry_id).
- * The `WHERE NOT EXISTS` clause matches {@link insertMessageStats}: forks
- * copy user entries verbatim into the child JSONL, so the same
+ * Forks copy user entries verbatim into the child JSONL, so the same
  * `(entry_id, timestamp)` must not land twice across different session files.
+ * Ownership follows the same order-independent rule as
+ * {@link insertMessageStats}: the lexicographically smallest `session_file`
+ * wins no matter which file the sync happens to reach first.
  */
 export function insertUserMessageStats(stats: UserMessageStats[]): number {
 	if (!db || stats.length === 0) return 0;
@@ -1487,13 +1545,16 @@ export function insertUserMessageStats(stats: UserMessageStats[]): number {
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 		WHERE NOT EXISTS (
 			SELECT 1 FROM user_messages
-			WHERE entry_id = ? AND timestamp = ? AND session_file <> ?
+			WHERE entry_id = ? AND timestamp = ? AND session_file < ?
 		)
 	`);
+
+	const supersede = db.prepare("DELETE FROM user_messages WHERE entry_id = ? AND timestamp = ? AND session_file > ?");
 
 	let inserted = 0;
 	const insert = db.transaction(() => {
 		for (const s of stats) {
+			supersede.run(s.entryId, s.timestamp, s.sessionFile);
 			const result = stmt.run(
 				s.sessionFile,
 				s.entryId,
@@ -1729,13 +1790,15 @@ export function getBehaviorByModel(cutoff?: number | null): BehaviorModelStats[]
 }
 
 /**
- * Insert tool-call rows. Idempotent via UNIQUE(session_file, tool_call_id);
- * the `WHERE NOT EXISTS` guard mirrors {@link insertMessageStats}: forked
- * sessions deep-copy assistant entries (same `entry_id`, `timestamp`, and
- * tool-call ids under a new file), so first-write-wins across the lineage
- * keeps aggregates from double counting. Keyed on the assistant entry
- * identity, not the call id alone — provider call ids are not a global
- * namespace across unrelated sessions.
+ * Insert tool-call rows. Idempotent via UNIQUE(session_file, tool_call_id).
+ * Forked sessions deep-copy assistant entries (same `entry_id`, `timestamp`,
+ * and tool-call ids under a new file), so ownership follows the same
+ * order-independent rule as {@link insertMessageStats}: the lexicographically
+ * smallest `session_file` wins. All three tables MUST agree on the owning file
+ * — token-share reporting joins tool calls back to their message row, and a
+ * split ownership silently zeroes it. Keyed on the assistant entry identity,
+ * not the call id alone — provider call ids are not a global namespace across
+ * unrelated sessions.
  */
 export function insertToolCalls(calls: ToolCallStats[]): number {
 	if (!db || calls.length === 0) return 0;
@@ -1748,13 +1811,18 @@ export function insertToolCalls(calls: ToolCallStats[]): number {
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 		WHERE NOT EXISTS (
 			SELECT 1 FROM tool_calls
-			WHERE entry_id = ? AND timestamp = ? AND tool_call_id = ? AND session_file <> ?
+			WHERE entry_id = ? AND timestamp = ? AND tool_call_id = ? AND session_file < ?
 		)
 	`);
+
+	const supersede = db.prepare(
+		"DELETE FROM tool_calls WHERE entry_id = ? AND timestamp = ? AND tool_call_id = ? AND session_file > ?",
+	);
 
 	let inserted = 0;
 	const insert = db.transaction(() => {
 		for (const c of calls) {
+			supersede.run(c.entryId, c.timestamp, c.toolCallId, c.sessionFile);
 			const result = stmt.run(
 				c.sessionFile,
 				c.entryId,
@@ -1767,8 +1835,8 @@ export function insertToolCalls(calls: ToolCallStats[]): number {
 				c.agentType,
 				c.callsInTurn,
 				c.argsChars,
-				// `WHERE NOT EXISTS` binds: skip when a different session_file
-				// already holds this (entry_id, timestamp, tool_call_id).
+				// `WHERE NOT EXISTS` binds: skip when an earlier-named session_file
+				// already owns this (entry_id, timestamp, tool_call_id).
 				c.entryId,
 				c.timestamp,
 				c.toolCallId,

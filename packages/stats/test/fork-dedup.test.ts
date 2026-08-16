@@ -262,4 +262,33 @@ describe("stats sync deduplicates forked-session entries", () => {
 		expect(requests).toHaveLength(1);
 		expect(requests[0].usage.premiumRequests).toBe(1);
 	});
+
+	// Regression: ownership used to be first-write-wins, and sync order comes
+	// from `readdir` (plus concurrent workers above `workers: 1`), so a fork
+	// reached first would take the parent's requests. `backfillForkDuplicates`
+	// documented the intended rule — the originating, timestamp-named file owns
+	// the entry — but nothing enforced it at insert time.
+	it("gives the entry to the originating file even when the fork is synced first", async () => {
+		await initDb();
+		const ts = Date.now();
+		const parentFile = "/tmp/fork-order/2026-06-24T10-00-00-000Z_parent.jsonl";
+		const forkFile = "/tmp/fork-order/2026-06-24T11-00-00-000Z_fork.jsonl";
+
+		// Fork lands first — the order the old guard got wrong.
+		insertMessageStats([makeStat(forkFile, "asst01ab", ts)]);
+		expect(getRecentRequests(10).filter(r => r.entryId === "asst01ab")[0].sessionFile).toBe(forkFile);
+
+		insertMessageStats([makeStat(parentFile, "asst01ab", ts)]);
+		const afterParent = getRecentRequests(10).filter(r => r.entryId === "asst01ab");
+		expect(afterParent).toHaveLength(1);
+		expect(afterParent[0].sessionFile).toBe(parentFile);
+		expect(getOverallStats().totalRequests).toBe(1);
+
+		// Re-syncing the fork afterwards must not steal it back.
+		insertMessageStats([makeStat(forkFile, "asst01ab", ts)]);
+		const afterRefork = getRecentRequests(10).filter(r => r.entryId === "asst01ab");
+		expect(afterRefork).toHaveLength(1);
+		expect(afterRefork[0].sessionFile).toBe(parentFile);
+		expect(getOverallStats().totalRequests).toBe(1);
+	});
 });
