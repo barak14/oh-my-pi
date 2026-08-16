@@ -265,7 +265,7 @@ describe("subagent LSP availability", () => {
 		}
 	});
 
-	it("clamps plan-mode mixed-capability tools despite ordinary settings", async () => {
+	it("keeps read-only LSP in plan mode while clamping mixed-capability tools", async () => {
 		mockAgents({
 			name: "task",
 			description: "Reviewer-like task agent",
@@ -280,11 +280,13 @@ describe("subagent LSP availability", () => {
 		await tool.execute("tool-call", TEST_TASK);
 
 		const options = getOptions();
-		expect(options?.enableLsp).toBe(false);
+		expect(options?.enableLsp).toBe(true);
 		expect(options?.enableIrc).toBe(false);
 		expect(options?.restrictToolNames).toBe(true);
-		expect(options?.toolNames).toEqual(["read", "grep", "glob", "web_search", "ast_grep"]);
-		expect(options?.toolNames).not.toContain("lsp");
+		// `restrictToolNames` with no explicit override is what makes the child
+		// read-only: `createAgentSession` sets `lspReadOnly = lspReadOnly ?? restrictToolNames`.
+		expect(options?.lspReadOnly ?? options?.restrictToolNames).toBe(true);
+		expect(options?.toolNames).toEqual(["read", "grep", "glob", "web_search", "lsp", "ast_grep"]);
 		expect(options?.toolNames).not.toContain("hub");
 		expect(options?.toolNames).not.toContain("bash");
 		expect(options?.toolNames).not.toContain("memory_edit");

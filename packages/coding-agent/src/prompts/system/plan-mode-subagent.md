@@ -14,8 +14,9 @@ You MUST explore the codebase and report findings. The main agent updates the pl
 
 <procedure>
 1. You MUST use read-only tools to investigate
-2. You MUST describe plan changes in your response text
-3. You MUST end with a Critical Files section
+2. Symbol questions (what is X, who calls X, what implements X) MUST use `lsp` — `inspect`, `how_used`, `references`, `call_hierarchy`. Reserve `grep`/`glob` for text-shaped questions: string literals, config keys, filenames, or symbols the language server does not resolve
+3. You MUST describe plan changes in your response text
+4. You MUST end with a Critical Files section
 </procedure>
 
 <output>

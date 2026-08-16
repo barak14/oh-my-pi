@@ -21,10 +21,17 @@ import type { LspClient, ServerConfig } from "./types";
 
 /**
  * LSP actions that do not mutate the workspace or language-server state.
- * Anything not in this set (rename, code_actions with apply, rename_file,
- * reload, raw request, etc.) is classified as write-tier.
+ *
+ * Membership is the allowlist for `session.lspReadOnly` sessions and picks the
+ * "read" approval tier; anything absent is treated as write-tier and hard-blocked
+ * under `lspReadOnly`. Unknown/new actions therefore fail closed — add them here
+ * when they are pure reads. The only intentional exclusions are `rename`,
+ * `rename_file`, `code_actions` (may apply edits), `reload` (restarts servers),
+ * `request` (arbitrary LSP method), and `graph` (spawns the graphify watcher);
+ * `lsp-readonly-actions.test.ts` pins that complement.
  */
 export const LSP_READONLY_ACTIONS: ReadonlySet<string> = new Set([
+	// Core language-server queries
 	"diagnostics",
 	"definition",
 	"type_definition",
@@ -36,6 +43,24 @@ export const LSP_READONLY_ACTIONS: ReadonlySet<string> = new Set([
 	"capabilities",
 	"call_hierarchy",
 	"type_hierarchy",
+	// Derived analyses over the index / workspace files
+	"inspect",
+	"how_used",
+	"call_sites_with_arg",
+	"changed_symbols",
+	"tests_for",
+	"protocol",
+	// Document extraction
+	"fetch_section",
+	"extract_code_blocks",
+	"frontmatter_query",
+	// AOSP / build-graph lookups
+	"find_class",
+	"find_service",
+	"find_module",
+	"build_deps",
+	"build_graph",
+	"sepolicy_analyze",
 ]);
 
 export interface LspStartupServerInfo {

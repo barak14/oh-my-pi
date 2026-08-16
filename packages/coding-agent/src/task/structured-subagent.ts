@@ -156,7 +156,16 @@ export class StructuredSubagentError extends Error {
 	}
 }
 
-const PLAN_MODE_TOOLS = ["read", "grep", "glob", "web_search"] as const;
+/**
+ * Plan subagents investigate but never mutate. `lsp` is included for semantic
+ * lookups (`inspect`, `how_used`, `references`); the session is `restrictToolNames`,
+ * so `createAgentSession` defaults `lspReadOnly` to true and the tool rejects
+ * every mutating action (rename/rename_file/code_actions/reload/request/graph).
+ * Text search alone answers "where is this string" but costs ~16x the context of
+ * `how_used` on symbol questions and silently reports nothing for symbols the
+ * server resolves but text search cannot attribute.
+ */
+const PLAN_MODE_TOOLS = ["read", "grep", "glob", "web_search", "lsp"] as const;
 
 function renderSubagentPrompt(assignment: string): string {
 	return prompt.render(subagentUserPromptTemplate, { assignment: assignment.trim() });
@@ -317,8 +326,7 @@ export async function resolveEffectiveSubagentPolicy(
 			request.isolation?.apply ??
 			(request.invocationKind === "task" ? request.session.settings.get("task.isolation.apply") : true),
 		enableLsp:
-			!planMode &&
-			(request.enableLsp ?? ((request.session.enableLsp ?? true) && request.session.settings.get("task.enableLsp"))),
+			request.enableLsp ?? ((request.session.enableLsp ?? true) && request.session.settings.get("task.enableLsp")),
 		enableIrc:
 			!planMode &&
 			(request.enableIrc ??
