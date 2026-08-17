@@ -59,8 +59,8 @@ pub struct ListWorkspaceOptions<'env> {
 	pub hidden:            Option<bool>,
 	/// Respect .gitignore files. Default: true.
 	pub gitignore:         Option<bool>,
-	/// Prune the built-in non-source directories ({@link EXCLUDED_DIRS}:
-	/// node_modules, dist, build, target, …). Turn off to list a vendor
+	/// Prune the built-in non-source directories (`EXCLUDED_DIRS`:
+	/// `node_modules`, `dist`, `build`, `target`, …). Turn off to list a vendor
 	/// directory the caller deliberately wants to show, e.g. an explorer tree
 	/// with "show ignored" enabled. `.git` is always pruned. Default: true.
 	pub skip_vendor_dirs:  Option<bool>,
