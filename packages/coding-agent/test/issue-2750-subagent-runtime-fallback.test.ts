@@ -8,7 +8,7 @@ import type { ServingModel } from "@oh-my-pi/pi-coding-agent/session/retry-fallb
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 
-function model(provider: string, id: string): Model<Api> {
+function model(provider: string, id: string, contextWindow = 128000): Model<Api> {
 	return buildModel({
 		provider,
 		id,
@@ -18,7 +18,7 @@ function model(provider: string, id: string): Model<Api> {
 		reasoning: false,
 		input: ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 128000,
+		contextWindow,
 		maxTokens: 8192,
 	});
 }
@@ -36,7 +36,10 @@ function model(provider: string, id: string): Model<Api> {
  * - `"served"` settles a real turn on it, which moves attribution.
  * - `"unproven"` errors on its first request, producing none of the run's work.
  */
-function createYieldingSession(fallback: "served" | "unproven" = "served"): AgentSession {
+function createYieldingSession(
+	fallback: "served" | "unproven" = "served",
+	fallbackModel: Model<Api> = model("fallback", "working-model"),
+): AgentSession {
 	const listeners: Array<(event: { type: string; [key: string]: unknown }) => void> = [];
 	const session = {
 		agent: { state: { systemPrompt: ["test"] } },
@@ -60,16 +63,17 @@ function createYieldingSession(fallback: "served" | "unproven" = "served"): Agen
 			const emit = (event: { type: string; [key: string]: unknown }): void => {
 				for (const listener of listeners) listener(event);
 			};
-			session.model = model("fallback", "working-model");
+			const fallbackSelector = `${fallbackModel.provider}/${fallbackModel.id}`;
+			session.model = fallbackModel;
 			emit({
 				type: "retry_fallback_applied",
 				from: "primary/bad-runtime-model",
-				to: "fallback/working-model",
+				to: fallbackSelector,
 				role: "subagent:issue-2750",
 			});
 			if (fallback === "served") {
-				session.servingModel = { selector: "fallback/working-model", isFallback: true };
-				emit({ type: "retry_fallback_succeeded", model: "fallback/working-model", role: "subagent:issue-2750" });
+				session.servingModel = { selector: fallbackSelector, isFallback: true };
+				emit({ type: "retry_fallback_succeeded", model: fallbackSelector, role: "subagent:issue-2750" });
 			}
 			emit({
 				type: "tool_execution_end",
@@ -185,6 +189,44 @@ describe("subagent runtime model resolution", () => {
 
 		expect(result.resolvedModel).toBe("primary/bad-runtime-model");
 		expect(result.resolvedModelIsFallback).toBeFalsy();
+	});
+
+	it("repoints the reported context window at the model a runtime switch handed the run to", async () => {
+		// The gauge on a subagent row is `<contextTokens>/<contextWindow>`. The
+		// window was captured once, at spawn-time model resolution, so a task
+		// pinned to a 272K model that fell back onto a 1M one kept dividing live
+		// token counts by 272K and rendered ~3.7x the real fill.
+		const primary = model("primary", "small-window-model", 272_000);
+		const fallback = model("fallback", "large-window-model", 1_000_000);
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
+			return {
+				session: createYieldingSession("served", fallback),
+				extensionsResult: {},
+				setToolUIContext: () => {},
+			} as never;
+		});
+
+		const agent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
+		const settings = Settings.isolated({});
+		settings.setModelRole("default", "primary/small-window-model");
+		const result = await runSubprocess({
+			cwd: "/tmp",
+			agent,
+			task: "work",
+			index: 0,
+			id: "window-follows-switch",
+			modelOverride: ["primary/small-window-model", "fallback/large-window-model"],
+			settings,
+			modelRegistry: {
+				refresh: async () => {},
+				getAvailable: () => [primary, fallback],
+				getApiKey: async () => "test-key",
+			} as never,
+			enableLsp: false,
+		});
+
+		expect(result.resolvedModel).toBe("fallback/large-window-model");
+		expect(result.contextWindow).toBe(1_000_000);
 	});
 
 	it("inherits an explicitly configured default fallback chain for a single subagent model", async () => {

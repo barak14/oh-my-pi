@@ -1713,9 +1713,24 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			progress.resolvedModelIsFallback = isFallback;
 			scheduleProgress(true);
 		};
+		// Capacity belongs to the model that will process the next request, which
+		// a runtime switch (retry fallback, prewalk hand-off) changes without
+		// touching the spawn-time resolution that seeded `contextWindow`. Left
+		// stale, the rendered `<pct>/<window>` divides live tokens by a foreign
+		// capacity — a task pinned to a 272K model that fell back onto a 1M one
+		// reported 57.8%/272K for a context filling 15.7% of the real window.
+		// Attribution above may still name the outgoing model until the new one
+		// settles a turn; headroom must not wait for that.
+		const publishContextWindow = (): void => {
+			const contextWindow = session.model?.contextWindow;
+			if (!contextWindow || contextWindow <= 0 || contextWindow === progress.contextWindow) return;
+			progress.contextWindow = contextWindow;
+			scheduleProgress(true);
+		};
 		return session.subscribe(event => {
 			emitSubagentEvent(event);
 			publishServingModel();
+			publishContextWindow();
 			if (event.type === "auto_retry_start") {
 				progress.retryState = {
 					attempt: event.attempt,
