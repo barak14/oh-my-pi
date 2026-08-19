@@ -278,6 +278,7 @@ export interface SessionAdvisorsHost {
 		currentModel?: Model | null,
 	): RetryFallbackSelector[];
 	isRetryFallbackSelectorSuppressed(selector: RetryFallbackSelector): boolean;
+	isRetryFallbackCandidateExhausted(candidate: Model, sessionId?: string, signal?: AbortSignal): Promise<boolean>;
 	noteRetryFallbackCooldown(currentSelector: string, retryAfterMs: number | undefined, errorMessage: string): void;
 	createCodexCompactionContext(options: {
 		trigger: CodexCompactionContext["trigger"];
@@ -1297,6 +1298,10 @@ export class SessionAdvisors {
 				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate || modelsAreEqual(candidate, currentModel)) continue;
+				// Never trade a retryable failure for a model whose own quota is spent.
+				if (await this.#host.isRetryFallbackCandidateExhausted(candidate, advisor.providerSessionId, signal)) {
+					continue;
+				}
 				const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisor.providerSessionId, { signal });
 				if (!apiKey) continue;
 				signal.throwIfAborted();

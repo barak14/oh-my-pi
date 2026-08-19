@@ -1541,6 +1541,8 @@ export class AgentSession {
 			findRetryFallbackCandidates: (role, selector, model) =>
 				this.#recovery.findRetryFallbackCandidates(role, selector, model),
 			isRetryFallbackSelectorSuppressed: selector => this.#recovery.isRetryFallbackSelectorSuppressed(selector),
+			isRetryFallbackCandidateExhausted: (candidate, sessionId, signal) =>
+				this.#recovery.isRetryFallbackCandidateExhausted(candidate, sessionId, signal),
 			noteRetryFallbackCooldown: (selector, retryAfterMs, errorMessage) =>
 				this.#recovery.noteRetryFallbackCooldown(selector, retryAfterMs, errorMessage),
 			createCodexCompactionContext: createMaintenanceCodexCompactionContext,

@@ -1280,6 +1280,45 @@ export class TurnRecovery {
 		return this.#host.modelRegistry.isSelectorSuppressed(selector.raw);
 	}
 
+	/**
+	 * True when a fallback candidate's provider has no quota left to spend right
+	 * now: every managed account is either temporarily blocked (a prior
+	 * `usage_limit_reached` / 429 wrote a block) or reports a fully consumed
+	 * window. `getApiKey` cannot express this — its last-resort ladder
+	 * deliberately hands out a blocked credential rather than no key — so
+	 * without this gate a transient failure on the primary (e.g. Anthropic
+	 * `overloaded_error`) switches onto a model that is guaranteed to answer
+	 * `usage_limit_reached`, and the provider's multi-hour retry-after then
+	 * blows past `retry.maxDelayMs` and kills the turn. Skipping the candidate
+	 * leaves the turn on the primary's own backoff (or surfaces the original
+	 * error) instead.
+	 *
+	 * Reserve is pinned to zero: only an actually spent window disqualifies a
+	 * candidate. `retry.usageReservePct` governs the opt-in
+	 * `retry.usageAwareFallback` preflight, not this reactive guard. Unknown,
+	 * unmanaged, or unreachable usage fails open.
+	 */
+	async isRetryFallbackCandidateExhausted(
+		candidate: Model,
+		sessionId: string = this.#host.sessionId(),
+		signal?: AbortSignal,
+	): Promise<boolean> {
+		try {
+			const health = await this.#host.modelRegistry.authStorage.getModelUsageHealth(candidate.provider, {
+				modelId: candidate.id,
+				sessionId,
+				baseUrl: candidate.baseUrl,
+				reserveFraction: 0,
+				signal,
+			});
+			// With a zero reserve, `reserve` means "nothing remaining" — the same
+			// wall as `depleted`, reached through a usage report rather than a block.
+			return health.state === "depleted" || health.state === "reserve";
+		} catch {
+			return false;
+		}
+	}
+
 	/** Records the cooldown that should suppress a failing selector. */
 	noteRetryFallbackCooldown(currentSelector: string, retryAfterMs: number | undefined, errorMessage: string): void {
 		let cooldownMs = retryAfterMs;
@@ -1650,6 +1689,10 @@ export class TurnRecovery {
 				// failed assistant is removed before continue(), so exclude it here to
 				// judge the request that will actually be sent (issue #8065).
 				if (!this.#host.contextFitsModel(candidate, failedMessage)) continue;
+				// A candidate whose own quota is spent turns a retryable failure into a
+				// guaranteed one, so it never gets the turn (see
+				// isRetryFallbackCandidateExhausted).
+				if (await this.isRetryFallbackCandidateExhausted(candidate)) continue;
 				const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 				if (!apiKey) continue;
 				return this.applyRetryFallbackCandidate(role, selector, currentSelector, options);
