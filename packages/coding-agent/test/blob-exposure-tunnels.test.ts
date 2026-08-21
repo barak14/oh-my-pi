@@ -53,15 +53,26 @@ function prepareFake(output: string, options: { exitCode?: number; restartOnce?:
 	return { argsFile, runsFile, signalsFile, restartMarker };
 }
 
+/**
+ * Poll the real clock for a side effect of the fake tunnel child. Fake timers
+ * cannot drive another process, and watching the directory does not work:
+ * on Bun 1.3.14 a directory `fs.watch` delivers only the first event of an
+ * inotify batch, so the child's burst of writes (args file, runs file, restart
+ * marker) loses every event after the first and a watch-driven wait never wakes.
+ */
+async function pollUntil(predicate: () => boolean, description: string, timeoutMs = 10_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!predicate()) {
+		if (Date.now() >= deadline) throw new Error(`timed out waiting for ${description}`);
+		await Bun.sleep(10);
+	}
+}
+
 async function waitForRestart(marker: string): Promise<void> {
-	if (fs.existsSync(marker) && fs.readFileSync(marker, "utf8").includes("restarted")) return;
-	const { promise, resolve } = Promise.withResolvers<void>();
-	const watcher = fs.watch(fakeBinDir, () => {
-		if (fs.existsSync(marker) && fs.readFileSync(marker, "utf8").includes("restarted")) resolve();
-	});
-	if (fs.existsSync(marker) && fs.readFileSync(marker, "utf8").includes("restarted")) resolve();
-	await promise;
-	watcher.close();
+	await pollUntil(
+		() => fs.existsSync(marker) && fs.readFileSync(marker, "utf8").includes("restarted"),
+		`restart marker ${path.basename(marker)}`,
+	);
 }
 
 function recordedArgs(invocation: FakeInvocation): string[] {
@@ -70,14 +81,7 @@ function recordedArgs(invocation: FakeInvocation): string[] {
 }
 
 async function waitForSignal(invocation: FakeInvocation): Promise<void> {
-	if (fs.existsSync(invocation.signalsFile)) return;
-	const { promise, resolve } = Promise.withResolvers<void>();
-	const watcher = fs.watch(fakeBinDir, (_event, filename) => {
-		if (filename === path.basename(invocation.signalsFile) && fs.existsSync(invocation.signalsFile)) resolve();
-	});
-	if (fs.existsSync(invocation.signalsFile)) resolve();
-	await promise;
-	watcher.close();
+	await pollUntil(() => fs.existsSync(invocation.signalsFile), `signal file ${path.basename(invocation.signalsFile)}`);
 }
 
 async function stopAndObserve(exposure: ActiveExposure, invocation: FakeInvocation): Promise<void> {
